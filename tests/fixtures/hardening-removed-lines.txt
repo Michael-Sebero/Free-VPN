@@ -1,0 +1,19 @@
+# Usage: hardening.sh [--revert]
+AllowTcpForwarding local
+LogLevel VERBOSE
+        '| All connections are logged and monitored. Disconnect          |' \
+        '| IMMEDIATELY if you are not an authorized user!                |' \
+    local s b found=0
+    if [ "$INIT" != systemd ]; then
+        for s in syslog-ng:syslog-ng rsyslog:rsyslogd socklog-unix:socklog; do
+            have "${s#*:}" || continue
+            found=1
+            if enable_service "${s%%:*}"; then pass "logging: ${s%%:*} enabled at boot"; else fail "logging: could not enable ${s%%:*}"; fi
+            break
+        done
+        [ "$found" = 1 ] || skip "logging: no syslog daemon installed"
+    fi
+    if have auditd; then
+        if enable_service auditd; then pass "auditd: enabled at boot"; else fail "auditd: could not enable"; fi
+    fi
+    do_firewall

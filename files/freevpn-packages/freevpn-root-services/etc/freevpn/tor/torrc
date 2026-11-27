@@ -1,0 +1,31 @@
+## Free-VPN Tor client: transparent proxy and DNS for the VPN clients.
+## Listen addresses, ports and the data directory are in the generated file below,
+## built from /etc/freevpn/gateway.conf (change that, then run: freevpn apply).
+%include /etc/freevpn/generated/torrc-site.conf
+
+## Tor starts as root to bind its ports, then runs as the tor user. The firewall
+## lets only the tor user reach Tor relays.
+User tor
+RunAsDaemon 0
+
+## Client only: never a relay, bridge or exit.
+ClientOnly 1
+ExitRelay 0
+ExitPolicy reject *:*
+
+## .onion names resolve to addresses in VirtualAddrNetworkIPv4, which the firewall
+## sends back into Tor, so onion services work for every VPN client.
+AutomapHostsOnResolve 1
+AutomapHostsSuffixes .onion,.exit
+
+ClientUseIPv4 1
+ClientUseIPv6 0
+
+## Control port for the watchdog and verify (cookie readable by root only).
+CookieAuthentication 1
+
+## Nothing about destinations is logged; logs and state stay in RAM.
+SafeLogging 1
+AvoidDiskWrites 1
+DisableAllSwap 1
+Log notice file /run/freevpn/log/tor/notices.log

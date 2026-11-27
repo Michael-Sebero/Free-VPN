@@ -1,0 +1,295 @@
+#!/bin/bash
+# End-to-end test of the gateway firewall and the client kill switch, without root and
+# without touching this computer's network: everything runs in private user, network
+# and mount namespaces.
+#
+#   tests/netns-firewall-test        (needs unshare, ip, nft, python3, setpriv, and
+#                                        subordinate uids in /etc/subuid for --map-auto)
+#
+# Topology (all in namespaces):
+#   client  eth0 192.168.50.20 ──┐                     ┌── "internet": 1.1.1.1, 9.9.9.9
+#           freevpn 10.66.66.2    │  inet (router br0)  │   every service answers DIRECT,
+#             │ (WireGuard       ├── 192.168.50.1 ─────┘   DNS answers 6.6.6.6 (a leak)
+#             │  stand-in)       │
+#   gateway freevpn 10.66.66.1 ───┘ lan0 192.168.50.10
+#           fake Tor TransPort (reports the original destination), fake Tor DNSPort
+#           (answers 10.192.0.7), fake I2P console/proxy, SSH, WireGuard and I2P ports
+#
+# The gateway loads the real rendered ruleset through svc firewall start; the client
+# loads the real kill switch through the client svc. WireGuard's encryption is replaced
+# by a bridge named like the WireGuard interface (one port per peer: the desktop, and a
+# "phone" that is a non-admin peer), which is all the rules look at.
+
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" != --inside ]; then
+    exec unshare --user --map-root-user --map-auto --net --mount --fork "$0" --inside
+fi
+
+PASSED=0 FAILED=0
+pass() { PASSED=$((PASSED + 1)); printf '  \e[32mPASS\e[0m %s\n' "$1"; }
+fail() { FAILED=$((FAILED + 1)); printf '  \e[31mFAIL\e[0m %s\n' "$1"; }
+section() { printf '\n\e[1m%s\e[0m\n' "$1"; }
+
+# expect REGEX DESCRIPTION COMMAND...
+expect() {
+    local want=$1 desc=$2 got
+    shift 2
+    got=$("$@" 2>&1 | head -n1)
+    if [[ "$got" =~ ^($want)$ ]]; then pass "$desc  [$got]"; else fail "$desc  [got '$got', want '$want']"; fi
+}
+
+PKG=$ROOT/files/freevpn-packages
+LIB=$PKG/freevpn-root-lib/usr/local/lib/freevpn
+T=$(mktemp -d)
+chmod 0755 "$T"
+# The probe runs as other users (tor, i2p, nobody) too, so it must not live in a private home
+install -m 0644 "$ROOT/tests/netns/probe.py" "$T/probe.py"
+PROBE="python3 -I $T/probe.py"
+CLIENTS=()
+cleanup() { kill "${CLIENTS[@]}" 2>/dev/null; umount "$T/ram" 2>/dev/null; rm -rf "$T"; }
+trap cleanup EXIT
+
+in_client() { ip netns exec client "$@"; }
+in_phone() { ip netns exec phone "$@"; }
+in_inet() { ip netns exec inet "$@"; }
+as_uid() { local u=$1; shift; setpriv --reuid="$u" --regid="$u" --clear-groups -- "$@"; }
+
+section "Building the namespaces"
+mount -t tmpfs tmpfs /run
+mkdir -p /run/netns
+ip netns add inet && ip netns add client && ip netns add phone || { echo "cannot create network namespaces"; exit 1; }
+ip link set lo up
+in_inet ip link set lo up
+in_client ip link set lo up
+in_phone ip link set lo up
+
+in_inet ip link add br0 type bridge
+ip link add lan0 type veth peer name lan-gw netns inet
+in_client ip link add eth0 type veth peer name lan-cl netns inet
+in_inet sh -c '
+    ip link set lan-gw master br0 && ip link set lan-cl master br0
+    ip addr add 192.168.50.1/24 dev br0
+    ip addr add 192.168.50.30/24 dev br0
+    ip addr add 1.1.1.1/32 dev lo && ip addr add 9.9.9.9/32 dev lo
+    ip link set br0 up && ip link set lan-gw up && ip link set lan-cl up'
+ip addr add 192.168.50.10/24 dev lan0
+ip link set lan0 up
+ip route add default via 192.168.50.1
+ip -6 addr add fd50::10/64 dev lan0 nodad
+in_inet ip -6 addr add fd50::1/64 dev br0 nodad
+
+# The WireGuard interface: one interface for every peer, like WireGuard's own
+ip link add freevpn type bridge
+ip link add pv-desk type veth peer name freevpn netns client
+ip link add pv-phone type veth peer name freevpn netns phone
+ip link set pv-desk master freevpn && ip link set pv-phone master freevpn
+ip link set pv-desk up && ip link set pv-phone up
+ip addr add 10.66.66.1/24 dev freevpn
+ip link set freevpn up
+# A phone: a non-admin peer whose WireGuard app sends everything into the tunnel
+in_phone sh -c '
+    ip addr add 10.66.66.3/24 dev freevpn && ip link set freevpn up
+    ip route add default via 10.66.66.1'
+in_client sh -c '
+    ip addr add 192.168.50.20/24 dev eth0 && ip link set eth0 up
+    ip route add default via 192.168.50.1
+    ip addr add 10.66.66.2/24 dev freevpn && ip link set freevpn up
+    # what wg-quick does for AllowedIPs = 0.0.0.0/0
+    ip route add default via 10.66.66.1 dev freevpn table 51820
+    ip rule add table main suppress_prefixlength 0 pref 100
+    ip rule add table 51820 pref 200'
+echo "  gateway, client and router/internet namespaces are up"
+
+section "Rendering and loading the gateway firewall (real files)"
+export FREEVPN_ETC=$T/etc FREEVPN_GEN=$T/etc/generated FREEVPN_RAM=$T/ram FREEVPN_STATE=$T/state \
+       FREEVPN_WG_DIR=$T/wg FREEVPN_NM_DIR=$T/nm FREEVPN_TLP_DIR=$T/no-tlp FREEVPN_LIB=$LIB \
+       FREEVPN_FIREWALL=$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft FREEVPN_INIT=none \
+       FREEVPN_RESOLV=$T/resolv.conf FREEVPN_PT_DIR=$T/pt
+mkdir -p "$FREEVPN_ETC/peers"
+cat > "$FREEVPN_ETC/gateway.conf" <<'EOF'
+LAN_IFACE=lan0
+LAN_ADDR=192.168.50.10/24
+LAN_GATEWAY=192.168.50.1
+LAN_UUID=00000000-0000-0000-0000-000000000000
+WG_IFACE=freevpn
+WG_NET=10.66.66.0/24
+WG_ADDR=10.66.66.1
+I2P_PORT=23456
+RADIOS_OFF=0
+ZRAM_SWAP=0
+EOF
+printf 'NAME=desktop\nADDR=10.66.66.2\nPUBKEY=x\nPSK=x\nADMIN=1\n' > "$FREEVPN_ETC/peers/desktop.peer"
+printf 'NAME=phone\nADDR=10.66.66.3\nPUBKEY=y\nPSK=y\nADMIN=0\n' > "$FREEVPN_ETC/peers/phone.peer"
+# Renders with the test's tor (43) and i2p (970) uids, then (re)loads the ruleset
+render_gw() {
+    (
+        # shellcheck source=../files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+        . "$LIB/common"
+        freevpn_load
+        problems=$(freevpn_validate) || { echo "$problems"; exit 1; }
+        TOR_UID=43 I2P_UID=970 PACMAN_UIDS=979
+        freevpn_render
+    ) && { ! nft list table inet freevpn >/dev/null 2>&1 || nft -I "$FREEVPN_GEN" -f "$FREEVPN_FIREWALL"; }
+}
+render_gw || { fail "render"; exit 1; }
+expect "ok" "svc firewall start loads the ruleset" bash -c "bash '$PKG/freevpn-root-base/usr/local/lib/freevpn/svc' firewall start 2>/dev/null && echo ok"
+expect "ok" "loading it a second time replaces it atomically" bash -c "nft -I '$FREEVPN_GEN' -f '$FREEVPN_FIREWALL' && [ \$(nft list tables | grep -c 'inet freevpn') = 1 ] && echo ok"
+expect "ok" "admin set holds only the admin peer" bash -c "nft list set inet freevpn admin_peers | grep -q 'elements = { 10.66.66.2 }' && echo ok"
+
+section "Loading the client kill switch (real files)"
+mkdir -p "$T/client"
+cp "$PKG/freevpn-root-client/etc/freevpn-client/killswitch.nft" "$T/client/"
+cat > "$T/client/client.conf" <<'EOF'
+WG_IFACE=freevpn
+GW_ENDPOINT_IP=192.168.50.10
+GW_PORT=51820
+GW_WG_ADDR=10.66.66.1
+CLIENT_ADDR=10.66.66.2
+ALLOW_LAN=""
+EOF
+CLIENT_SVC=$PKG/freevpn-root-client/usr/local/lib/freevpn-client/svc
+expect "ok" "client svc killswitch start loads the kill switch" in_client env CLIENT_ETC="$T/client" bash -c "bash '$CLIENT_SVC' killswitch start 2>/dev/null; nft list table inet freevpn_client >/dev/null && echo ok"
+
+python3 -I "$ROOT/tests/netns/fake_services.py" gateway 23456 > "$T/gw.log" 2>&1 &
+CLIENTS+=($!)
+in_inet python3 -I "$ROOT/tests/netns/fake_services.py" internet > "$T/inet.log" 2>&1 &
+CLIENTS+=($!)
+for _ in $(seq 1 50); do grep -q ready "$T/gw.log" && grep -q ready "$T/inet.log" && break; sleep 0.1; done
+
+section "VPN client traffic through the gateway"
+expect "reply TOR 1.1.1.1:443" "HTTPS goes into Tor with its real destination" in_client $PROBE tcp 1.1.1.1 443
+expect "reply TOR 1.1.1.1:80" "HTTP goes into Tor" in_client $PROBE tcp 1.1.1.1 80
+expect "refused" "TCP to a non-web port (6881, public BitTorrent) is refused" in_client $PROBE tcp 1.1.1.1 6881
+expect "reset|closed" "a BitTorrent handshake on a web port is cut off" in_client $PROBE tcp 1.1.1.1 443 --bittorrent
+expect "refused" "UDP (QUIC on 443) is refused at once" in_client $PROBE udp 9.9.9.9 443
+expect "A 10.192.0.7" "DNS to 9.9.9.9 is answered by Tor, not the real server" in_client $PROBE dns 9.9.9.9 example.com
+expect "A 10.192.0.7" "DNS to the router is answered by Tor too" in_client $PROBE dns 192.168.50.1 example.com
+expect "reply TOR 10.192.0.7:6667" ".onion addresses reach Tor on any port" in_client $PROBE tcp 10.192.0.7 6667
+expect "refused" "other private networks are refused through the VPN" in_client $PROBE tcp 192.168.77.7 443
+expect "reply CONSOLE" "admin peer (desktop) reaches the I2P console / I2PSnark" in_client $PROBE tcp 10.66.66.1 7657
+expect "refused" "non-admin peer (phone) cannot reach the I2P console / I2PSnark" in_phone $PROBE tcp 10.66.66.1 7657
+expect "reply SSH" "admin peer reaches SSH" in_client $PROBE tcp 10.66.66.1 22
+expect "refused" "non-admin peer cannot reach SSH" in_phone $PROBE tcp 10.66.66.1 22
+expect "reply I2PPROXY" "every peer can use the I2P proxy for .i2p sites" in_phone $PROBE tcp 10.66.66.1 4444
+expect "reply SAM" "every peer can torrent through I2P (SAM bridge)" in_phone $PROBE tcp 10.66.66.1 7656
+expect "refused" "...but a torrent client's public BitTorrent is still refused" in_phone $PROBE tcp 9.9.9.9 6881
+expect "reply SOCKS" "admin peer reaches Tor's SOCKS port for Tor Browser" in_client $PROBE tcp 10.66.66.1 9150
+expect "refused" "non-admin peer cannot use Tor's SOCKS port (it could carry BitTorrent)" in_phone $PROBE tcp 10.66.66.1 9150
+expect "reply TOR 1.1.1.1:443" "the phone's HTTPS goes into Tor too" in_phone $PROBE tcp 1.1.1.1 443
+expect "A 10.192.0.7" "the phone's DNS is answered by Tor" in_phone $PROBE dns 8.8.8.8 example.com
+expect "refused" "the phone's UDP is refused" in_phone $PROBE udp 9.9.9.9 443
+expect "refused" "Tor's SOCKS port is not open to clients" in_client $PROBE tcp 10.66.66.1 9050
+
+section "The gateway's own traffic"
+expect "reply TOR 1.1.1.1:443" "root's HTTPS is sent through Tor" $PROBE tcp 1.1.1.1 443
+expect "reply TOR 1.1.1.1:443" "pacman's download user (alpm) reaches mirrors through Tor: updates work" as_uid 979 $PROBE tcp 1.1.1.1 443
+expect "A 10.192.0.7" "pacman's download user's DNS is answered by Tor" as_uid 979 $PROBE dns 9.9.9.9 example.com
+expect "refused" "pacman's download user cannot use non-web ports" as_uid 979 $PROBE tcp 1.1.1.1 6881
+expect "refused" "other accounts on the server have no network at all" as_uid 65534 $PROBE tcp 1.1.1.1 443
+expect "eperm|unreachable|refused" "...not even DNS" as_uid 65534 $PROBE dns 9.9.9.9 example.com
+expect "reply CONSOLE" "...but loopback services still work for them" as_uid 65534 $PROBE tcp 127.0.0.1 7657
+expect "refused" "root's TCP to a non-web port is refused at once" $PROBE tcp 1.1.1.1 6881
+expect "eperm|unreachable" "root's UDP is blocked" $PROBE udp 9.9.9.9 443
+expect "A 10.192.0.7" "the gateway's DNS (to any server) is answered by Tor" $PROBE dns 9.9.9.9 example.com
+expect "reply DIRECT" "the tor user reaches relays directly over TCP" as_uid 43 $PROBE tcp 1.1.1.1 443
+expect "eperm|unreachable" "the tor user cannot send UDP" as_uid 43 $PROBE udp 9.9.9.9 443
+expect "reply DIRECT" "the i2p user reaches I2P peers over TCP" as_uid 970 $PROBE tcp 1.1.1.1 6881
+expect "reply DIRECT" "the i2p user reaches I2P peers over UDP" as_uid 970 $PROBE udp 9.9.9.9 443
+expect "A 10.192.0.7" "the i2p user's DNS is answered by Tor" as_uid 970 $PROBE dns 9.9.9.9 example.com
+expect "eperm|unreachable|timeout" "IPv6 cannot leave the gateway" bash -c "ping -6 -c1 -W1 fd50::1 >/dev/null 2>&1 && echo leaked || echo eperm"
+
+section "Tor bridges open only what they need"
+expect "eperm|unreachable|refused" "without bridges the tor user cannot use DNS" as_uid 43 $PROBE dns 192.168.50.1 example.com
+mkdir -p "$FREEVPN_ETC/tor"
+echo 'webtunnel [2001:db8::1]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://example.com/a ver=0.0.1' > "$FREEVPN_ETC/tor/bridges.txt"
+echo 'TOR_BRIDGES=custom' >> "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "A 6.6.6.6" "webtunnel bridges: the tor user may ask the router for bridge names" as_uid 43 $PROBE dns 192.168.50.1 example.com
+expect "eperm|unreachable|refused" "webtunnel bridges: the tor user still cannot send other UDP" as_uid 43 $PROBE udp 9.9.9.9 443
+expect "A 10.192.0.7" "webtunnel bridges: everyone else's DNS still goes to Tor" $PROBE dns 192.168.50.1 example.com
+expect "eperm|unreachable|refused" "webtunnel bridges: the tor user cannot ask other resolvers" as_uid 43 $PROBE dns 9.9.9.9 example.com
+mkdir -p "$FREEVPN_PT_DIR"
+echo '{"bridges":{"snowflake":["snowflake 192.0.2.4:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://snowflake-broker.example/ fronts=cdn.example ice=stun:stun.example:3478"]}}' > "$FREEVPN_PT_DIR/pt_config.json"
+sed -i 's/^TOR_BRIDGES=.*/TOR_BRIDGES=snowflake/' "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "reply DIRECT" "snowflake bridges: the tor user may send UDP (WebRTC)" as_uid 43 $PROBE udp 9.9.9.9 443
+expect "eperm|unreachable" "snowflake bridges: other users still cannot send UDP" $PROBE udp 9.9.9.9 443
+expect "refused" "snowflake bridges: client UDP is still refused" in_client $PROBE udp 9.9.9.9 443
+sed -i 's/^TOR_BRIDGES=.*/TOR_BRIDGES=none/' "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "eperm|unreachable" "bridges off again: the tor user's UDP is blocked again" as_uid 43 $PROBE udp 9.9.9.9 443
+
+section "Only devices in the room's network can connect (192.168.50.30 is a LAN device)"
+expect "reply WG" "WireGuard answers a device on the LAN" in_inet $PROBE udp 192.168.50.10 51820 --src 192.168.50.30
+expect "timeout" "WireGuard ignores the internet" in_inet $PROBE udp 192.168.50.10 51820 --src 1.1.1.1
+expect "timeout" "WireGuard ignores the router itself (a port forward or NAT loopback arrives from it)" in_inet $PROBE udp 192.168.50.10 51820
+echo 'WG_ENDPOINT=vpn.example.net' >> "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "timeout" "a public WG_ENDPOINT left from an older install opens nothing" in_inet $PROBE udp 192.168.50.10 51820 --src 1.1.1.1
+sed -i '/^WG_ENDPOINT=/d' "$FREEVPN_ETC/gateway.conf"
+echo 'WG_ALLOW_FROM="0.0.0.0/0"' >> "$FREEVPN_ETC/gateway.conf"
+expect "ok" "WG_ALLOW_FROM cannot open it to the internet (the configuration is refused)" bash -c "( . '$LIB/common'; freevpn_load; freevpn_validate ) >/dev/null || echo ok"
+sed -i '/^WG_ALLOW_FROM=/d' "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "timeout" "I2P peers cannot connect in from the internet" in_inet $PROBE tcp 192.168.50.10 23456 --src 1.1.1.1
+expect "timeout" "...nor from the LAN (I2P takes no incoming connections)" in_inet $PROBE tcp 192.168.50.10 23456 --src 192.168.50.30
+expect "timeout" "the I2P console is closed to the LAN" in_inet $PROBE tcp 192.168.50.10 7657 --src 192.168.50.30
+expect "timeout" "the SAM bridge is closed to the LAN" in_inet $PROBE tcp 192.168.50.10 7656 --src 192.168.50.30
+expect "timeout" "Tor's ports are closed to the LAN" in_inet $PROBE tcp 192.168.50.10 9040 --src 192.168.50.30
+expect "timeout" "SSH is closed to the LAN (LAN_SSH_FROM empty)" in_inet $PROBE tcp 192.168.50.10 22 --src 192.168.50.30
+echo 'LAN_SSH_FROM="192.168.50.30"' >> "$FREEVPN_ETC/gateway.conf"
+render_gw
+expect "reply SSH" "SSH answers a LAN device listed in LAN_SSH_FROM" in_inet $PROBE tcp 192.168.50.10 22 --src 192.168.50.30
+expect "timeout" "...but not the router" in_inet $PROBE tcp 192.168.50.10 22
+expect "timeout" "...nor the internet" in_inet $PROBE tcp 192.168.50.10 22 --src 1.1.1.1
+sed -i '/^LAN_SSH_FROM=/d' "$FREEVPN_ETC/gateway.conf"
+render_gw
+
+section "Coexisting with Linux-Hardening-Script's iptables firewall"
+# The same filter table Linux-Hardening-Script loads: input dropped except loopback, replies and SSH
+iptables-restore <<'EOF'
+*filter
+:INPUT DROP [0:0]
+:FORWARD DROP [0:0]
+:OUTPUT ACCEPT [0:0]
+-A INPUT -i lo -j ACCEPT
+-A INPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+-A INPUT -m conntrack --ctstate INVALID -j DROP
+-A INPUT -p tcp --dport 22 -j ACCEPT
+COMMIT
+EOF
+expect "timeout" "with that firewall alone, client traffic into Tor is dropped" in_client $PROBE tcp 1.1.1.1 443
+expect "timeout" "...and WireGuard too" in_inet $PROBE udp 192.168.50.10 51820 --src 192.168.50.30
+( . "$LIB/common"; freevpn_load; freevpn_iptables_compat )
+expect "reply TOR 1.1.1.1:443" "with Free-VPN's accept rules on top, client traffic reaches Tor again" in_client $PROBE tcp 1.1.1.1 443
+expect "reply WG" "...and WireGuard answers the LAN again" in_inet $PROBE udp 192.168.50.10 51820 --src 192.168.50.30
+expect "timeout" "...but still not the internet" in_inet $PROBE udp 192.168.50.10 51820 --src 1.1.1.1
+expect "refused" "Free-VPN's own table still refuses what it refuses (BitTorrent port)" in_client $PROBE tcp 1.1.1.1 6881
+expect "timeout" "the hardening firewall still drops everything else (Tor's ports from the LAN)" in_inet $PROBE tcp 192.168.50.10 9040
+iptables -F; iptables -P INPUT ACCEPT; iptables -P FORWARD ACCEPT
+
+section "Fail closed"
+nft delete table inet freevpn
+expect "timeout|refused|unreachable" "with the gateway table deleted, client traffic still cannot get out (no forwarding)" in_client $PROBE tcp 1.1.1.1 6881
+expect "timeout|refused|unreachable" "...and client DNS gets no answer from the real server" in_client $PROBE dns 9.9.9.9 example.com
+nft -I "$FREEVPN_GEN" -f "$FREEVPN_FIREWALL"
+
+section "Client kill switch"
+expect "reply WG" "the tunnel's own packets to the gateway are allowed" in_client $PROBE udp 192.168.50.10 51820
+expect "refused|unreachable|eperm" "the LAN is blocked outside the tunnel (ALLOW_LAN empty)" in_client $PROBE tcp 192.168.50.1 80
+expect "unreachable|eperm" "IPv6 is refused" in_client bash -c "ping -6 -c1 -W1 fd50::10 >/dev/null 2>&1 && echo leaked || echo eperm"
+in_client ip link set freevpn down
+expect "refused|unreachable|eperm" "tunnel down: TCP cannot fall back to the normal route" in_client $PROBE tcp 1.1.1.1 443
+expect "unreachable|eperm" "tunnel down: DNS cannot fall back to the router" in_client $PROBE dns 192.168.50.1 example.com
+expect "unreachable|eperm" "tunnel down: UDP cannot leave" in_client $PROBE udp 9.9.9.9 443
+in_client ip link set freevpn up
+in_client ip route add default via 10.66.66.1 dev freevpn table 51820 2>/dev/null
+expect "reply TOR 1.1.1.1:443" "tunnel back: traffic flows through Tor again" in_client $PROBE tcp 1.1.1.1 443
+sed -i 's|^ALLOW_LAN=.*|ALLOW_LAN="192.168.50.0/24"|' "$T/client/client.conf"
+in_client env CLIENT_ETC="$T/client" bash "$CLIENT_SVC" killswitch start 2>/dev/null
+expect "reply DIRECT" "ALLOW_LAN opens the LAN" in_client $PROBE tcp 192.168.50.1 80
+expect "A 10.192.0.7" "with ALLOW_LAN, DNS to the router still goes to Tor" in_client $PROBE dns 192.168.50.1 example.com
+
+printf '\n\e[1m%d passed, %d failed\e[0m\n' "$PASSED" "$FAILED"
+[ "$FAILED" -eq 0 ]

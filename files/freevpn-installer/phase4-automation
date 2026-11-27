@@ -1,0 +1,42 @@
+#!/bin/bash
+# Phase 4: everything starts at boot by itself and recovers after network interruptions.
+# Sourced by the installer; needs lib and common.
+
+phase4() {
+    bold "=== Phase 4: automatic start and recovery ==="
+    freevpn_load
+    freevpn_firewall_required || die "run phase 3 first"
+
+    install_freevpn_package freevpn-root-automation
+    install_freevpn_package "freevpn-init-$INIT_SYSTEM"
+    install_verify
+    check_freevpn_install
+    chmod 0755 /etc/NetworkManager/dispatcher.d/90-freevpn-recover
+
+    # network-online.target only means something with NetworkManager-wait-online enabled
+    [ "$INIT_SYSTEM" = systemd ] && systemctl enable NetworkManager-wait-online.service &>/dev/null
+    add_service NetworkManager
+    # The RAM overlay starts at the next boot, not now (see phase 3)
+    add_service freevpn-overlay
+    local services="freevpn-firewall freevpn-wireguard freevpn-tor freevpn-watchdog freevpn-powerkey"
+    [ "$I2P_ENABLED" = 1 ] && services+=" freevpn-i2p"
+    # shellcheck disable=SC2086
+    enable_and_start $services
+    # the installer upgraded the whole system when it started; the next automatic update is in a week
+    install -d -m 0755 "$FREEVPN_STATE"
+    [ -f "$FREEVPN_STATE/last-update" ] || date +%s > "$FREEVPN_STATE/last-update"
+    if [ "$AUTO_UPDATE" = 1 ]; then
+        info "weekly automatic upgrades are on (at ${AUTO_REBOOT_HOUR}:00: packages, the newest Free-VPN, then a reboot)"
+    fi
+}
+
+# verify, installed beside the runtime library: the watchdog runs its checks once after
+# every boot, for the login status line
+install_verify() {
+    local dest=$FREEVPN_DESTDIR/usr/local/lib/freevpn/verify
+    if replace_file "$HERE/verify" "$dest" 755; then
+        REPLACED_COUNT=$((REPLACED_COUNT + 1))
+    else
+        FAILED_FILES+=("$dest")
+    fi
+}

@@ -1,0 +1,7 @@
+#!/bin/bash
+# upgrade: bring this Free-VPN server fully up to date, then reboot. It does the same by itself
+# once a week. System packages (keyring first), I2P and Tor's bridge software, all through Tor
+# and signature-checked; then the newest Free-VPN from its repository, whose own sync reinstalls
+# everything; then a reboot so everything runs the new versions. Your settings
+# (/etc/freevpn/gateway.conf), users and keys are kept.
+exec /usr/local/bin/freevpn upgrade "$@"

@@ -1,0 +1,883 @@
+#!/bin/bash
+# Unit tests for the Free-VPN scripts, without root and without changing this
+# computer: runs in private user, mount and network namespaces, installs into a staging
+# root (FREEVPN_DESTDIR), and uses fake tor/i2p users and a fake wg.
+#
+#   tests/unit-test
+#
+# Covers: IPv4 helpers and config validation, rendering (nftables variables, torrc,
+# WireGuard and NetworkManager files, client configs), the freevpn CLI (peers, console
+# password), I2P configuration generation, package-directory file delivery and verification,
+# the generated init packages, and the syntax of every script and ruleset.
+
+set -u
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+if [ "${1:-}" != --inside ]; then
+    exec unshare --user --map-root-user --map-auto --mount --net --fork "$0" --inside
+fi
+
+PASSED=0 FAILED=0
+pass() { PASSED=$((PASSED + 1)); printf '  \e[32mPASS\e[0m %s\n' "$1"; }
+fail() { FAILED=$((FAILED + 1)); printf '  \e[31mFAIL\e[0m %s\n' "$1"; [ -n "${2:-}" ] && printf '       %s\n' "$2"; }
+section() { printf '\n\e[1m%s\e[0m\n' "$1"; }
+ok() { local d=$1; shift; if "$@" >/dev/null 2>&1; then pass "$d"; else fail "$d"; fi; }
+not() { ! "$@"; }
+has() { grep -qxF -- "$2" "$1"; }
+
+PKG=$ROOT/files/freevpn-packages
+LIB=$PKG/freevpn-root-lib/usr/local/lib/freevpn
+FREEVPN_BIN=$PKG/freevpn-root-base/usr/local/bin/freevpn
+SVC=$PKG/freevpn-root-base/usr/local/lib/freevpn/svc
+T=$(mktemp -d)
+chmod 0755 "$T"    # unprivileged test users (the sshd check) must be able to enter it
+trap 'rm -rf "$T" 2>/dev/null' EXIT
+
+# Fake tor (43) and i2p (970) users for id(1), chown and the firewall uids
+cp /etc/passwd "$T/passwd"; cp /etc/group "$T/group"
+grep -q '^tor:' "$T/passwd" || echo 'tor:x:43:43::/var/lib/tor:/usr/bin/nologin' >> "$T/passwd"
+grep -q '^i2p:' "$T/passwd" || echo 'i2p:x:970:970::/nonexistent:/usr/bin/nologin' >> "$T/passwd"
+grep -q '^alpm:' "$T/passwd" || echo 'alpm:x:979:979::/:/usr/bin/nologin' >> "$T/passwd"
+grep -q '^pkgdl:' "$T/passwd" || echo 'pkgdl:x:981:981::/:/usr/bin/nologin' >> "$T/passwd"
+grep -q '^nobody:' "$T/passwd" || echo 'nobody:x:65534:65534::/:/usr/bin/nologin' >> "$T/passwd"
+grep -q '^nobody:' "$T/group" || echo 'nobody:x:65534:' >> "$T/group"
+grep -q '^tor:' "$T/group" || echo 'tor:x:43:' >> "$T/group"
+grep -q '^i2p:' "$T/group" || echo 'i2p:x:970:' >> "$T/group"
+chmod 0644 "$T/passwd" "$T/group"
+mount --bind "$T/passwd" /etc/passwd
+mount --bind "$T/group" /etc/group
+TOR_ID=$(id -u tor) I2P_ID=$(id -u i2p)
+
+# A fake wg: random private keys, a deterministic public key per private key
+mkdir -p "$T/bin"
+cat > "$T/bin/wg" <<'EOF'
+#!/bin/bash
+case "$1" in
+    genkey|genpsk) head -c 32 /dev/urandom | base64 ;;
+    pubkey) read -r k; printf '%s' "$k" | sha256sum | cut -c1-64 | xxd -r -p | base64 ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$T/bin/wg"
+command -v xxd >/dev/null || { printf '#!/bin/sh\npython3 -c "import sys,binascii;sys.stdout.buffer.write(binascii.unhexlify(sys.stdin.read().strip()))"\n' > "$T/bin/xxd"; chmod +x "$T/bin/xxd"; }
+export PATH=$T/bin:$PATH
+
+export FREEVPN_ETC=$T/etc FREEVPN_GEN=$T/etc/generated FREEVPN_RAM=$T/ram FREEVPN_STATE=$T/state \
+       FREEVPN_WG_DIR=$T/wg FREEVPN_NM_DIR=$T/nm FREEVPN_TLP_DIR=$T/no-tlp FREEVPN_LIB=$LIB \
+       FREEVPN_PEERS=$T/etc/peers FREEVPN_KEYS=$T/etc/keys FREEVPN_PT_DIR=$T/pt FREEVPN_RESOLV=$T/resolv.conf \
+       FREEVPN_CONF=$T/etc/gateway.conf FREEVPN_INIT=none I2P_HOME=$T/opt-i2p \
+       FREEVPN_FIREWALL=$T/no-firewall-yet
+mkdir -p "$FREEVPN_ETC" "$FREEVPN_KEYS"
+cat > "$FREEVPN_CONF" <<'EOF'
+LAN_IFACE=enp0s25
+LAN_ADDR=192.168.1.50/24
+LAN_GATEWAY=192.168.1.1
+LAN_UUID=0f6a7f0e-1111-4222-8333-944455556666
+WG_IFACE=freevpn
+WG_NET=10.66.66.0/24
+WG_ADDR=10.66.66.1
+WG_ENDPOINT=vpn.example.net
+I2P_PORT=23456
+RADIOS_OFF=0
+LAN_SSH_FROM="192.168.1.20"
+EOF
+echo "I2PSNARK_DIR=$T/snark" >> "$FREEVPN_CONF"
+# shellcheck source=../files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+. "$LIB/common"
+
+section "IPv4 helpers and validation"
+ok "cidr_network 192.168.1.50/24" test "$(cidr_network 192.168.1.50/24)" = 192.168.1.0/24
+ok "cidr_network 10.66.66.77/29" test "$(cidr_network 10.66.66.77/29)" = 10.66.66.72/29
+ok "cidr_contains 10.192.0.0/10 10.200.1.1" cidr_contains 10.192.0.0/10 10.200.1.1
+ok "cidr_contains rejects 10.64.0.1 for 10.192.0.0/10" not cidr_contains 10.192.0.0/10 10.64.0.1
+ok "cidrs_overlap 10.0.0.0/8 and 10.66.66.0/24" cidrs_overlap 10.0.0.0/8 10.66.66.0/24
+ok "cidrs_overlap is false for 192.168.1.0/24 and 192.168.2.0/24" not cidrs_overlap 192.168.1.0/24 192.168.2.0/24
+ok "valid_ipv4 rejects 256.1.1.1" not valid_ipv4 256.1.1.1
+ok "valid_ipv4 rejects 1.2.3" not valid_ipv4 1.2.3
+ok "valid_ipv4 accepts 08.8.8.8 (no octal trap)" valid_ipv4 08.8.8.8
+ok "valid_port rejects 0 and 70000" bash -c ". '$LIB/common'; ! valid_port 0 && ! valid_port 70000 && valid_port 51820"
+freevpn_load
+ok "the example gateway.conf is valid" freevpn_validate
+ok "derived LAN_NET is 192.168.1.0/24" test "$LAN_NET" = 192.168.1.0/24
+ok "tor and i2p uids are found" test "$TOR_UID:$I2P_UID" = "$TOR_ID:$I2P_ID"
+out=$(WG_NET=192.168.1.0/24 WG_ADDR=192.168.1.1 freevpn_validate)
+case "$out" in *overlaps*) pass "a VPN subnet overlapping the LAN is rejected" ;; *) fail "overlap not detected" "$out" ;; esac
+out=$(TOR_TCP_PORTS="80 99999" freevpn_validate)
+case "$out" in *99999*) pass "an invalid Tor port is rejected" ;; *) fail "bad port not detected" "$out" ;; esac
+
+section "freevpn CLI: peers, rendering, console password"
+wg genkey > "$FREEVPN_KEYS/server.key"
+ok "peer add desktop --admin" bash "$FREEVPN_BIN" peer add desktop --admin
+ok "peer add phone" bash "$FREEVPN_BIN" peer add phone
+ok "peer add with an imported public key" bash "$FREEVPN_BIN" peer add laptop --pubkey "$(wg genkey | wg pubkey)"
+ok "there is no per-peer endpoint (no way to dial in from outside)" not bash "$FREEVPN_BIN" peer add remote --endpoint vpn.example.net
+ok "a duplicate peer name is refused" not bash "$FREEVPN_BIN" peer add phone
+ok "a bad peer name is refused" not bash "$FREEVPN_BIN" peer add 'bad name;'
+ok "a bad public key is refused" not bash "$FREEVPN_BIN" peer add x --pubkey notakey
+freevpn_read_peer "$FREEVPN_PEERS/desktop.peer"; ok "desktop got 10.66.66.2, admin" test "$PEER_ADDR:$PEER_ADMIN" = 10.66.66.2:1
+freevpn_read_peer "$FREEVPN_PEERS/phone.peer"; ok "phone got 10.66.66.3, not admin" test "$PEER_ADDR:$PEER_ADMIN" = 10.66.66.3:0
+ok "peer files are private (0600)" test "$(stat -c %a "$FREEVPN_PEERS/phone.peer")" = 600
+ok "an imported key leaves no client private key on the gateway" test ! -e "$FREEVPN_CLIENTS/laptop.conf"
+ok "client files are written to RAM ($FREEVPN_RAM), not /etc" test -f "$FREEVPN_RAM/clients/phone.conf"
+ok "peer files never hold a client private key" not grep -qs '^CLIENT_KEY=' "$FREEVPN_PEERS"/*.peer
+c=$FREEVPN_CLIENTS/phone.conf
+ok "client config: clients dial the LAN address, even with a public WG_ENDPOINT left in gateway.conf" has "$c" "Endpoint = 192.168.1.50:51820"
+ok "client config: DNS is the gateway" has "$c" "DNS = 10.66.66.1"
+ok "client config: full tunnel incl. IPv6 (no IPv6 leak on phones)" has "$c" "AllowedIPs = 0.0.0.0/0, ::/0"
+ok "client config: server key matches" has "$c" "PublicKey = $(wg pubkey < "$FREEVPN_KEYS/server.key")"
+ok "client configs are private (0600)" test "$(stat -c %a "$c")" = 600
+w=$FREEVPN_WG_DIR/freevpn.conf
+ok "server config lists three peers" test "$(grep -c '^\[Peer\]' "$w")" = 3
+ok "server config: address and port" bash -c "grep -qx 'Address = 10.66.66.1/24' '$w' && grep -qx 'ListenPort = 51820' '$w'"
+ok "server config is private (0600)" test "$(stat -c %a "$w")" = 600
+old=$(grep '^PUBKEY=' "$FREEVPN_PEERS/phone.peer")
+ok "peer rekey" bash "$FREEVPN_BIN" peer rekey phone
+ok "rekey replaces the key and the client file" bash -c "! grep -qx '$old' '$FREEVPN_PEERS/phone.peer' && grep -q \"PublicKey = \" '$FREEVPN_CLIENTS/phone.conf'"
+rm -f "$FREEVPN_CLIENTS/phone.conf"
+out=$(bash "$FREEVPN_BIN" peer show phone 2>&1)
+case "$out" in *"peer rekey phone"*) pass "after a reboot (client file gone), peer show explains how to rekey" ;; *) fail "peer show without a client file" "$out" ;; esac
+bash "$FREEVPN_BIN" peer rekey phone >/dev/null
+ok "peer set tor-browser=1" bash "$FREEVPN_BIN" peer set phone tor-browser=1
+ok "a --tor-browser peer may use the SOCKS port" grep -q 'socks_peers { 10.66.66.2, 10.66.66.3 }' "$FREEVPN_GEN/freevpn-sets.nft"
+bash "$FREEVPN_BIN" peer set phone tor-browser=0 >/dev/null
+ok "without it, only admins may" grep -q 'socks_peers { 10.66.66.2 }' "$FREEVPN_GEN/freevpn-sets.nft"
+ok "peer set rejects unknown settings" not bash "$FREEVPN_BIN" peer set phone root=1
+bash "$FREEVPN_BIN" peer remove desktop >/dev/null
+ok "peer remove deletes the peer and its client file" test ! -e "$FREEVPN_PEERS/desktop.peer" -a ! -e "$FREEVPN_CLIENTS/desktop.conf"
+ok "the freed address is reused" bash -c "bash '$FREEVPN_BIN' peer add tablet >/dev/null && grep -qx ADDR=10.66.66.2 '$FREEVPN_PEERS/tablet.peer'"
+bash "$FREEVPN_BIN" peer add desktop --admin >/dev/null
+v=$FREEVPN_GEN/freevpn-vars.nft
+ok "nft vars: interfaces" bash -c "grep -qx 'define LAN_IF = \"enp0s25\"' '$v' && grep -qx 'define WG_IF = \"freevpn\"' '$v'"
+ok "nft vars: tor/i2p uids" bash -c "grep -qx 'define TOR_UID = $TOR_ID' '$v' && grep -qx 'define I2P_UID = $I2P_ID' '$v'"
+ok "nft vars: Tor ports as a set" has "$v" "define TOR_TCP_PORTS = { 80, 443, 8080, 8443 }"
+ALPM_ID=$(id -u alpm)
+ok "nft vars: only root, pacman's download user, tor and i2p may use the network" has "$v" "define HOST_NET_USERS = { 0, $TOR_ID, $I2P_ID, $ALPM_ID }"
+printf '[options]\nDownloadUser = pkgdl   # custom\n' > "$T/pacman.conf"
+ok "a custom pacman DownloadUser is allowed too" test "$(FREEVPN_PACMAN_CONF=$T/pacman.conf bash -c ". '$LIB/common'; freevpn_pacman_uids")" = "$ALPM_ID $(id -u pkgdl)"
+ok "nft vars: WireGuard answers only the LAN, whatever the old WG_ENDPOINT says" has "$v" "define WG_FROM = { 192.168.1.0/24 }"
+ok "WG_ALLOW_FROM adds further private networks of the building" bash -c ". '$LIB/common'; freevpn_load; WG_ALLOW_FROM='192.168.20.0/24'; [ \"\$(freevpn_wg_from)\" = '{ 192.168.1.0/24, 192.168.20.0/24 }' ]"
+ok "...but never the internet (any, public networks)" bash -c ". '$LIB/common'; freevpn_load; WG_ALLOW_FROM='0.0.0.0/0 8.8.8.0/24'; [ \"\$(freevpn_wg_from)\" = '{ 192.168.1.0/24 }' ] && WG_ALLOW_FROM=any && [ \"\$(freevpn_wg_from)\" = '{ 192.168.1.0/24 }' ]"
+out=$(WG_ALLOW_FROM="nonsense" freevpn_validate)
+case "$out" in *WG_ALLOW_FROM*) pass "a bad WG_ALLOW_FROM is rejected" ;; *) fail "bad WG_ALLOW_FROM accepted" "$out" ;; esac
+out=$(WG_ALLOW_FROM="0.0.0.0/0" freevpn_validate)
+case "$out" in *"not a private network"*) pass "a public WG_ALLOW_FROM is rejected" ;; *) fail "public WG_ALLOW_FROM accepted" "$out" ;; esac
+out=$(LAN_SSH_FROM="192.168.1.1" freevpn_validate)
+case "$out" in *"may not list the router"*) pass "LAN_SSH_FROM may not list the router" ;; *) fail "router in LAN_SSH_FROM accepted" "$out" ;; esac
+out=$(LAN_SSH_FROM="8.8.8.8" freevpn_validate)
+case "$out" in *"not an address on the LAN"*) pass "...nor an address outside the LAN" ;; *) fail "LAN_SSH_FROM outside the LAN accepted" "$out" ;; esac
+ok "I2P runs hidden: it takes no incoming connections" grep -q '"router.hiddenMode=true"' "$PKG/freevpn-root-base/usr/local/lib/freevpn/svc"
+ok "the installer no longer asks about remote access" not grep -qi 'outside your home\|Forward UDP port\|Public hostname' "$ROOT/files/freevpn-installer/phase1-network"
+freevpn_read_peer "$FREEVPN_PEERS/desktop.peer"
+ok "nft sets: admin set holds only the admin peer ($PEER_ADDR)" has "$FREEVPN_GEN/freevpn-sets.nft" "add element inet freevpn admin_peers { $PEER_ADDR }"
+ok "nft sets: LAN SSH allow-list" has "$FREEVPN_GEN/freevpn-sets.nft" "add element inet freevpn lan_ssh { 192.168.1.20 }"
+r=$FREEVPN_GEN/torrc-site.conf
+ok "torrc: TransPort on loopback and the VPN, isolated per client" bash -c "grep -qx 'TransPort 127.0.0.1:9040 IsolateClientAddr IsolateClientProtocol' '$r' && grep -qx 'TransPort 10.66.66.1:9040 IsolateClientAddr IsolateClientProtocol' '$r'"
+ok "torrc: DNSPort on loopback and the VPN" bash -c "grep -qx 'DNSPort 127.0.0.1:5353' '$r' && grep -qx 'DNSPort 10.66.66.1:5353' '$r'"
+ok "torrc: state in RAM" has "$r" "DataDirectory $FREEVPN_RAM/tor"
+ok "torrc: SOCKS and control on loopback only" bash -c "grep -qx 'SocksPort 127.0.0.1:9050' '$r' && grep -qx 'ControlPort 127.0.0.1:9051' '$r'"
+n=$FREEVPN_NM_DIR/freevpn-lan.nmconnection
+ok "NetworkManager profile: static address and router" has "$n" "address1=192.168.1.50/24,192.168.1.1"
+ok "NetworkManager profile: IPv6 off, retries forever, Wake-on-LAN" bash -c "grep -qx 'method=disabled' '$n' && grep -qx 'autoconnect-retries=0' '$n' && grep -qx 'wake-on-lan=64' '$n'"
+ok "NetworkManager profile is private (0600)" test "$(stat -c %a "$n")" = 600
+before=$(md5sum "$v" "$w" | md5sum)
+bash "$FREEVPN_BIN" apply >/dev/null
+ok "apply without changes rewrites nothing" test "$before" = "$(md5sum "$v" "$w" | md5sum)"
+out=$(bash "$FREEVPN_BIN" console-password --random)
+pw=$(printf '%s\n' "$out" | sed -n 's/^I2P console password: //p')
+ok "console password: I2P's digest MD5(user:i2prouter:password) is stored" \
+    test "$(cat "$FREEVPN_ETC/i2p/console.auth")" = "admin $(printf 'admin:i2prouter:%s' "$pw" | md5sum | cut -d' ' -f1)"
+ok "console.auth is private (0600)" test "$(stat -c %a "$FREEVPN_ETC/i2p/console.auth")" = 600
+
+section "Tor bridges"
+ok "bridges add accepts an obfs4 line" bash "$FREEVPN_BIN" bridges add 'obfs4 203.0.113.7:443 0123456789ABCDEF0123456789ABCDEF01234567 cert=AbCd+/0123= iat-mode=0'
+ok "bridges add accepts a webtunnel line" bash "$FREEVPN_BIN" bridges add 'webtunnel [2001:db8::7]:443 0123456789ABCDEF0123456789ABCDEF01234567 url=https://cdn.example.org/path ver=0.0.1'
+ok "bridges add refuses junk" not bash "$FREEVPN_BIN" bridges add 'obfs4; rm -rf /'
+ok "adding a bridge switches to custom bridges" grep -qx 'TOR_BRIDGES=custom' "$FREEVPN_CONF"
+r=$FREEVPN_GEN/torrc-site.conf
+ok "torrc: UseBridges" has "$r" "UseBridges 1"
+ok "torrc: one lyrebird for every transport" has "$r" "ClientTransportPlugin obfs4,webtunnel exec $T/pt/lyrebird"
+ok "torrc: the bridge lines" bash -c "grep -q '^Bridge obfs4 203.0.113.7:443 ' '$r' && grep -q '^Bridge webtunnel \[2001:db8::7\]:443 ' '$r'"
+ok "webtunnel lets only the tor user ask the router for names" grep -q 'insert rule inet freevpn egress meta skuid \$TOR_UID oifname \$LAN_IF ip daddr \$LAN_GATEWAY meta l4proto { tcp, udp } th dport 53 accept' "$FREEVPN_GEN/freevpn-sets.nft"
+ok "webtunnel does not open UDP" not grep -q 'meta l4proto udp accept' "$FREEVPN_GEN/freevpn-sets.nft"
+mkdir -p "$T/pt"
+echo '{"bridges":{"snowflake":["snowflake 192.0.2.3:80 2B280B23E1107BB62ABFC40DDCC8824814F80A72 fingerprint=2B280B23E1107BB62ABFC40DDCC8824814F80A72 url=https://broker.example/"],"obfs4":["obfs4 192.0.2.5:443 AAAA cert=x iat-mode=0"]}}' > "$T/pt/pt_config.json"
+ok "bridges use snowflake" bash "$FREEVPN_BIN" bridges use snowflake
+ok "snowflake: built-in lines from pt_config.json" grep -q '^Bridge snowflake 192.0.2.3:80 ' "$r"
+ok "snowflake: UDP for the tor user only" grep -q 'insert rule inet freevpn output meta skuid \$TOR_UID oifname \$LAN_IF meta l4proto udp accept' "$FREEVPN_GEN/freevpn-sets.nft"
+ok "the ruleset compiles with bridge rules" nft -c -I "$FREEVPN_GEN" -f "$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft"
+ok "bridges use none" bash "$FREEVPN_BIN" bridges use none
+ok "no bridges: no UseBridges, no extra openings" bash -c "! grep -q UseBridges '$r' && ! grep -q 'insert rule' '$FREEVPN_GEN/freevpn-sets.nft'"
+ok "an unknown bridge mode is refused" not bash "$FREEVPN_BIN" bridges use carrier-pigeon
+
+section "Signed downloads (updates)"
+# shellcheck source=../files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates
+. "$PKG/freevpn-root-base/usr/local/lib/freevpn/updates"
+G=$T/gpg; mkdir -m 0700 "$G"
+gpg --homedir "$G" --batch --quiet --passphrase '' --quick-gen-key 'freevpn test <t@example.invalid>' ed25519 sign never 2>/dev/null
+fpr=$(gpg --homedir "$G" --batch --with-colons --list-keys 2>/dev/null | awk -F: '/^fpr/ { print $10; exit }')
+gpg --homedir "$G" --batch --armor --export > "$T/key.asc" 2>/dev/null
+echo "release" > "$T/release.tar"
+gpg --homedir "$G" --batch --quiet --detach-sign --armor -o "$T/release.tar.asc" "$T/release.tar" 2>/dev/null
+ok "a release signed by the pinned key is accepted" freevpn_verify_sig "$T/release.tar" "$T/release.tar.asc" "$T/key.asc" "$fpr"
+ok "the same signature from a key that is not pinned is refused" not freevpn_verify_sig "$T/release.tar" "$T/release.tar.asc" "$T/key.asc" "${I2P_SIGNING_KEYS[@]}"
+echo "tampered" >> "$T/release.tar"
+ok "a modified release is refused" not freevpn_verify_sig "$T/release.tar" "$T/release.tar.asc" "$T/key.asc" "$fpr"
+cat > "$T/bin/curl" <<'EOF'
+#!/bin/sh
+case "$*" in
+    *geti2p.net*) printf '<a href="https://files.i2p.net/2.15.0/i2pinstall_2.15.0.jar">x</a> i2psource_2.15.0.tar.bz2 i2psource_2.9.1.tar.bz2' ;;
+    *downloads.json*) printf '{"comment":"x","version": "16.0.3","downloads":{}}' ;;
+esac
+EOF
+chmod +x "$T/bin/curl"
+ok "the newest I2P version is found (2.15.0, not 2.9.1)" test "$(freevpn_latest_i2p)" = 2.15.0
+ok "the current Tor Browser version is found" test "$(freevpn_latest_tor_browser)" = 16.0.3
+rm -f "$T/bin/curl"
+
+section "I2P configuration (svc i2p prepare)"
+mkdir -p "$I2P_HOME"
+echo 'i2p-projekt.i2p=8ZAW~KzGFMUEj0pdchy6GQOOZbuzbqpWtiApEj8LHy2~O~58XKxRrA43cA23a9oDpNZDqWhRWEtehSnX5NoCwJcXWWdO1ksKEUim6cQLP-VpQyuZTIIqwSADwgoe6ikxZG0NGvy5FijgxF4EW9zg39nhUNKRejYNHhOBZKIX38qYyXoB8XCVJybKg89aMMPsCT884F0CLBKbHeYhpYGmhE4YW~aV21c5pebivvxeJPWuTBAOmYxAIgJE3fFU-fucQn9YyGUFa8F3t-0Vco-9qVNSEWfgrdXOdKT6orr3sfssiKo3ybRWdTpxycZ6wB4qHWgTSU5A-gOA3ACTCMZBsASN3W5cz6GRZCspQ0HNu~R~nJ8V06Mmw~iVYOu5lDvipmG6-dJky6XRxCedczxMM1GWFoieQ8Ysfuxq-j8keEtaYmyUQme6TcviCEvQsxyVirr~dTC-F8aZ~y2AlG5IJz5KD02nO6TRkI2fgjHhv9OZ9nskh-I2jxAzFP6Is1kyAAAA' > "$I2P_HOME/hosts.txt"
+cat > "$I2P_HOME/i2ptunnel.config" <<'EOF'
+tunnel.0.name=I2P HTTP Proxy
+tunnel.0.type=httpclient
+tunnel.0.sharedClient=true
+tunnel.0.interface=127.0.0.1
+tunnel.0.listenPort=4444
+tunnel.0.proxyList=exit.stormycloud.i2p
+tunnel.0.startOnLoad=true
+tunnel.0.option.inbound.length=3
+tunnel.1.name=Irc2P
+tunnel.1.type=ircclient
+tunnel.1.interface=127.0.0.1
+tunnel.1.listenPort=6668
+tunnel.1.startOnLoad=true
+tunnel.5.name=I2P HTTPS Proxy
+tunnel.5.type=connectclient
+tunnel.5.interface=127.0.0.1
+tunnel.5.listenPort=4445
+tunnel.5.proxyList=outproxy-tor.meeh.i2p
+tunnel.5.startOnLoad=true
+EOF
+ok "svc i2p prepare (state in RAM)" bash "$SVC" i2p prepare
+c=$FREEVPN_RAM/i2p
+ok "router.config: fixed I2P port for TCP and UDP" bash -c "grep -qx 'i2np.udp.port=23456' '$c/router.config' && grep -qx 'i2np.ntcp.port=23456' '$c/router.config'"
+ok "router.config: no UPnP, no external I2CP, no self-update" bash -c "grep -qx 'i2np.upnp.enable=false' '$c/router.config' && grep -qx 'i2cp.disableInterface=true' '$c/router.config' && grep -qx 'router.updateDisabled=true' '$c/router.config'"
+ok "router.config: console password enabled" bash -c "grep -qx 'routerconsole.auth.enable=true' '$c/router.config' && grep -q '^routerconsole.auth.i2prouter.admin.md5=[0-9a-f]\{32\}$' '$c/router.config'"
+ok "clients.config: console on 127.0.0.1 and the VPN address only" has "$c/clients.config" "clientApp.0.args=7657 127.0.0.1,10.66.66.1 ./webapps/"
+ok "clients.config: the SAM bridge for torrent clients, on the VPN address only" bash -c "grep -qx 'clientApp.1.main=net.i2p.sam.SAMBridge' '$c/clients.config' && grep -qx 'clientApp.1.args=sam.keys 10.66.66.1 7656 i2cp.tcp.host=127.0.0.1 i2cp.tcp.port=7654' '$c/clients.config' && grep -qx 'clientApp.1.startOnLoad=true' '$c/clients.config'"
+ok "i2ptunnel: HTTP proxy on the VPN address" has "$c/i2ptunnel.config" "tunnel.0.interface=10.66.66.1"
+ok "i2ptunnel: no clearnet outproxy (clearnet goes through Tor)" has "$c/i2ptunnel.config" "tunnel.0.proxyList="
+ok "i2ptunnel: other tunnels are off" bash -c "grep -qx 'tunnel.1.startOnLoad=false' '$c/i2ptunnel.config' && grep -qx 'tunnel.5.startOnLoad=false' '$c/i2ptunnel.config'"
+ok "i2ptunnel: other proxy options are kept" has "$c/i2ptunnel.config" "tunnel.0.option.inbound.length=3"
+ok "I2PSnark saves into the download directory" has "$c/i2psnark.config.d/i2psnark.config" "i2psnark.dir=$T/snark"
+ok "the download directory belongs to i2p" test "$(stat -c %u "$T/snark")" = "$I2P_ID"
+ok "I2P files belong to the i2p user" test "$(stat -c %u "$c/router.config")" = "$I2P_ID"
+ok "I2P files are private" test -z "$(find "$c" -perm /077 | head -n1)"
+ok "susimail (webmail) is off" has "$c/webapps.config" "webapps.susimail.startOnLoad=false"
+mkdir -p "$FREEVPN_STATE/i2p"
+printf 'router.firstInstalled=123\ni2np.udp.port=1111\nrouterconsole.auth.i2prouter.olduser.md5=00000000000000000000000000000000\n' > "$FREEVPN_STATE/i2p/router.config"
+I2P_STATE_IN_RAM=0 bash -c "echo I2P_STATE_IN_RAM=0 >> '$FREEVPN_CONF'; bash '$SVC' i2p prepare"
+p=$FREEVPN_STATE/i2p/router.config
+ok "persistent mode keeps the router's own settings" has "$p" "router.firstInstalled=123"
+ok "persistent mode still applies the gateway's settings" bash -c "grep -qx 'i2np.udp.port=23456' '$p' && ! grep -qx 'i2np.udp.port=1111' '$p'"
+ok "old console accounts are removed" not grep -q olduser "$p"
+sed -i '/^I2P_STATE_IN_RAM=0$/d' "$FREEVPN_CONF"
+
+section "Rulesets compile (nft --check)"
+FW=$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft
+ok "gateway ruleset with the rendered variables" nft -c -I "$FREEVPN_GEN" -f "$FW"
+mkdir -p "$T/client/generated"
+printf 'define CLIENT_IF = "freevpn"\ndefine GW_ENDPOINT_IP = 192.168.1.50\ndefine GW_PORT = 51820\ndefine GW_WG_ADDR = 10.66.66.1\ndefine CLIENT_ADDR = 10.66.66.2\n' > "$T/client/generated/freevpn-client-vars.nft"
+echo 'add element inet freevpn_client lan_allow { 192.168.1.0/24 }' > "$T/client/generated/freevpn-client-sets.nft"
+ok "client kill switch" nft -c -I "$T/client/generated" -f "$PKG/freevpn-root-client/etc/freevpn-client/killswitch.nft"
+
+section "File delivery (install -D, then cmp)"
+D=$T/root
+export FREEVPN_DESTDIR=$D
+(
+    # shellcheck source=../files/freevpn-installer/lib
+    . "$ROOT/files/freevpn-installer/lib"
+    for p in freevpn-root-lib freevpn-root-base freevpn-root-server freevpn-root-laptop freevpn-root-grub freevpn-root-hardening \
+             freevpn-root-services freevpn-root-firewall freevpn-root-automation \
+             freevpn-root-client freevpn-init-systemd freevpn-init-openrc freevpn-init-runit freevpn-init-dinit freevpn-init-s6; do
+        install_freevpn_package "$p" >/dev/null
+    done
+    check_freevpn_install >/dev/null
+) && pass "every package installs and verifies" || fail "file delivery failed"
+ok "svc is executable (755)" test "$(stat -c %a "$D/usr/local/lib/freevpn/svc")" = 755
+ok "common is a plain file (644)" test "$(stat -c %a "$D/usr/local/lib/freevpn/common")" = 644
+ok "the NetworkManager hook is 755" test "$(stat -c %a "$D/etc/NetworkManager/dispatcher.d/90-freevpn-recover")" = 755
+ok "OpenRC scripts are executable" test -x "$D/etc/init.d/freevpn-tor"
+ok "runit and s6 run files are executable" bash -c "test -x '$D/etc/runit/sv/freevpn-tor/run' && test -x '$D/etc/s6/sv/freevpn-tor/run'"
+ok "configuration files are not executable" test "$(stat -c %a "$D/etc/freevpn/tor/torrc")" = 644
+ok "installed files equal the repository's" cmp -s "$D/etc/freevpn/nftables/gateway.nft" "$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft"
+echo changed > "$T/changed"
+( . "$ROOT/files/freevpn-installer/lib"; replace_file "$T/changed" "$D/etc/freevpn/tor/torrc" 644 ) && ok "replace_file overwrites and verifies" has "$D/etc/freevpn/tor/torrc" changed
+ln -sfn /run/systemd/resolve/stub-resolv.conf "$D/etc/resolv.conf"
+printf 'nameserver 192.168.1.1\n' > "$T/resolv.new"
+( . "$ROOT/files/freevpn-installer/lib"; replace_file "$T/resolv.new" "$D/etc/resolv.conf" 644 )
+ok "a resolv.conf symlink (systemd-resolved) is replaced by the file" bash -c "test ! -L '$D/etc/resolv.conf' && grep -qx 'nameserver 192.168.1.1' '$D/etc/resolv.conf'"
+ln -sfn /run/systemd/resolve/stub-resolv.conf "$T/resolv.conf"
+( . "$LIB/common"; freevpn_load; FREEVPN_FIREWALL=$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft; TOR_UID=43 I2P_UID=970; freevpn_render )
+ok "freevpn renders resolv.conf (router) once the firewall is installed" bash -c "test ! -L '$T/resolv.conf' && grep -qx 'nameserver 192.168.1.1' '$T/resolv.conf'"
+ok "the kernel hardening is in the sysctl file" bash -c "grep -qx 'kernel.kptr_restrict = 2' '$D/etc/sysctl.d/90-freevpn.conf' && grep -qx -- '-kernel.unprivileged_userns_clone = 0' '$D/etc/sysctl.d/90-freevpn.conf'"
+ok "unused protocols are blacklisted (phase 3), Bluetooth already in phase 1" bash -c "grep -qx 'install dccp /bin/false' '$D/etc/modprobe.d/90-freevpn.conf' && grep -qx 'install bluetooth /bin/false' '$D/etc/modprobe.d/90-freevpn-no-bluetooth.conf'"
+ok "SSH drop-in: keys only" grep -qx 'PasswordAuthentication no' "$D/etc/ssh/sshd_config.d/05-freevpn.conf"
+ok "journald drop-in: RAM only, named to win over other drop-ins" bash -c "grep -qx 'Storage=volatile' '$D/etc/systemd/journald.conf.d/99-freevpn.conf'"
+if command -v sshd >/dev/null 2>&1; then
+    # As an unprivileged user: namespace-root cannot own the host's privilege-separation directory
+    mkdir -m 0777 "$T/sshd" && chmod 0755 "$D" "$D/etc" "$D/etc/ssh" "$D/etc/ssh/sshd_config.d"
+    printf 'Include %s/etc/ssh/sshd_config.d/*.conf\nHostKey %s/sshd/hostkey\n' "$D" "$T" > "$T/sshd/sshd_config"
+    chmod 0644 "$T/sshd/sshd_config" "$D/etc/ssh/sshd_config.d/05-freevpn.conf"
+    ok "sshd accepts the drop-in" setpriv --reuid=65534 --regid=65534 --clear-groups -- \
+        sh -c "ssh-keygen -q -t ed25519 -N '' -f '$T/sshd/hostkey' && sshd -t -f '$T/sshd/sshd_config'"
+fi
+rm -f "$D/etc/freevpn/tor/torrc" && mkdir "$D/etc/freevpn/tor/torrc"
+out=$( . "$ROOT/files/freevpn-installer/lib"; FAILED_FILES=(); install_freevpn_package freevpn-root-services >/dev/null 2>&1; check_freevpn_install 2>&1 )
+rmdir "$D/etc/freevpn/tor/torrc"
+case "$out" in *"could NOT be replaced"*) pass "a file that cannot be replaced stops the installer" ;; *) fail "an unwritable destination was not reported" "$out" ;; esac
+unset FREEVPN_DESTDIR
+
+section "Kernel and power settings"
+ok "server sysctl is delivered (BBR, fq, auto-reboot after a kernel panic)" bash -c "grep -qx 'net.ipv4.tcp_congestion_control = bbr' '$D/etc/sysctl.d/80-freevpn-server.conf' && grep -qx 'kernel.panic = 20' '$D/etc/sysctl.d/80-freevpn-server.conf'"
+ok "laptop sysctl is delivered" grep -qx 'net.ipv4.conf.all.drop_gratuitous_arp = 1' "$D/etc/sysctl.d/70-freevpn-laptop.conf"
+# Final value of a key when 70, 80 and 90 are applied in that order (the last one wins)
+final() { awk -F' *= *' -v k="$1" '$1 == k { v = $2 } END { print v }' "$D/etc/sysctl.d/70-freevpn-laptop.conf" "$D/etc/sysctl.d/80-freevpn-server.conf" "$D/etc/sysctl.d/90-freevpn.conf"; }
+ok "precedence: SysRq ends up off (176/4 before)" test "$(final kernel.sysrq)" = 0
+ok "precedence: TCP timestamps end up off (1 before)" test "$(final net.ipv4.tcp_timestamps)" = 0
+ok "precedence: strict reverse-path filtering (2 before)" test "$(final net.ipv4.conf.all.rp_filter)" = 1
+ok "precedence: no martian logging (1 before)" test "$(final net.ipv4.conf.all.log_martians)" = 0
+ok "precedence: no forwarding" test "$(final net.ipv4.ip_forward)" = 0
+ok "precedence: the server networking stays (BBR, 16 MiB buffers)" bash -c "[ \"\$(awk -F' *= *' '\$1 == \"net.core.rmem_max\" { v = \$2 } END { print v }' '$D/etc/sysctl.d/70-freevpn-laptop.conf' '$D/etc/sysctl.d/80-freevpn-server.conf' '$D/etc/sysctl.d/90-freevpn.conf')\" = 16777216 ]"
+ok "TLP: laptop profile with Wake-on-LAN kept on" bash -c "grep -qx 'WOL_DISABLE=N' '$D/etc/tlp.conf' && ! grep -qx 'WOL_DISABLE=Y' '$D/etc/tlp.conf'"
+ok "TLP: radios off at every start, battery held at 75-85%" bash -c "grep -qx 'DEVICES_TO_DISABLE_ON_STARTUP=\"bluetooth wifi wwan\"' '$D/etc/tlp.conf' && grep -qx 'STOP_CHARGE_THRESH_BAT0=85' '$D/etc/tlp.conf'"
+ok "no Bluetooth module can load (core, USB, every vendor driver)" bash -c "for m in bluetooth btusb btintel btrtl btbcm btmtk btqca hci_uart bnep rfcomm hidp; do grep -qx \"install \$m /bin/false\" '$D/etc/modprobe.d/90-freevpn-no-bluetooth.conf' || exit 1; done"
+g=$D/etc/default/grub
+ok "GRUB: the file sources the machine's parameters, then the hardening" bash -c "[ \$(grep -n 'grub.local' '$g' | head -n1 | cut -d: -f1) -lt \$(grep -n 'grub.freevpn' '$g' | tail -n1 | cut -d: -f1) ]"
+
+section "Kernel command line (GRUB settings and hardening)"
+mkdir -p "$T/default"
+cat > "$T/default/grub" <<'EOF'
+GRUB_DEFAULT=0
+GRUB_CMDLINE_LINUX_DEFAULT="quiet resume=UUID=1111-2222 rootflags=subvol=@,compress=zstd"
+GRUB_CMDLINE_LINUX="cryptdevice=UUID=abcd-ef01:cryptroot root=/dev/mapper/cryptroot nvidia-drm.modeset=1"
+EOF
+(
+    GRUB_DIR=$T/default
+    # shellcheck source=../files/freevpn-installer/phase3-security
+    . "$ROOT/files/freevpn-installer/phase3-security"
+    tokens=$(grub_machine_params "$GRUB_DIR/grub")
+    [ "$tokens" = "cryptdevice=UUID=abcd-ef01:cryptroot root=/dev/mapper/cryptroot resume=UUID=1111-2222 rootflags=subvol=@,compress=zstd" ] || { echo "tokens: $tokens"; exit 1; }
+    write_grub_local "$tokens"
+    write_grub_freevpn
+) && pass "the machine's encryption, root, resume and btrfs parameters are carried over" || fail "machine parameters not carried over"
+cp "$g" "$T/default/grub"
+mount --bind "$T/default" /etc/default
+line=$(sh -c '. /etc/default/grub; printf "%s|%s|%s" "$GRUB_CMDLINE_LINUX" "$GRUB_CMDLINE_LINUX_DEFAULT" "$GRUB_TIMEOUT"')
+umount /etc/default
+case "$line" in *"cryptdevice=UUID=abcd-ef01:cryptroot root=/dev/mapper/cryptroot resume=UUID=1111-2222"*) pass "the final kernel line still unlocks and finds the root disk" ;; *) fail "the final kernel line lost the boot parameters" "$line" ;; esac
+case "$line" in *"rootflags=noatime,lazytime,subvol=@,compress=zstd"*) pass "btrfs options are merged into the shipped rootflags (not overridden)" ;; *) fail "rootflags merge" "$line" ;; esac
+case "$line" in *"iommu=pt"*) fail "iommu=pt survived" "$line" ;; *"iommu.passthrough=0"*"iommu.strict=1"*) pass "DMA protection: iommu=pt becomes strict translation" ;; *) fail "iommu" "$line" ;; esac
+case "$line" in *"module_blacklist=bluetooth,btusb"*) pass "Bluetooth is blocked on the kernel command line too" ;; *) fail "module_blacklist" "$line" ;; esac
+case "$line" in *"init_on_alloc=1 init_on_free=1"*) pass "freed memory is zeroed (keys and client state do not linger)" ;; *) fail "init_on_free" "$line" ;; esac
+case "$line" in *"lsm=capability,landlock,lockdown,yama,apparmor,bpf"*) pass "the security modules (AppArmor, Landlock, lockdown, Yama) stay" ;; *) fail "lsm list" "$line" ;; esac
+case "$line" in *"|2") pass "a two-second boot menu, so a failing option can be undone" ;; *) fail "GRUB_TIMEOUT" "$line" ;; esac
+case "$line" in *nvidia-drm*) fail "a driver option was carried over without need" ;; *) pass "only boot-critical parameters are carried over" ;; esac
+
+section "Linux-Hardening-Script: the original, or Free-VPN's edition"
+H=$PKG/freevpn-root-hardening/usr/local/bin/hardening-script
+reasons() { ( . "$ROOT/files/freevpn-installer/phase3-security"; lhs_harsh_reasons "$1" ); }
+ok "Free-VPN's edition is executable and parses" bash -c "test -x '$H' && bash -n '$H'"
+ok "Free-VPN's edition passes the harshness check" test -z "$(reasons "$H")"
+ok "it runs every other step of the original, in order" test "$(sed -n '/^main() {/,/^}/p' "$H" | grep -oE '^    (do_[a-z]+|s6_commit|summary)$' | tr -d ' ' | tr '\n' ' ')" = "do_modules do_coredumps do_shell do_logindefs do_pam do_shells do_homes do_cron do_netprivacy do_ssh do_banners do_services do_perms s6_commit do_aide summary "
+ok "no iptables firewall, no syslog daemon or auditd enabled" bash -c "! sed -n '/^main() {/,/^}/p' '$H' | grep -qx '    do_firewall' && ! sed -n '/^do_services() {/,/^}/p' '$H' | grep -q enable_service"
+ok "SSH: INFO logging, no forwarding" bash -c "grep -qx 'LogLevel INFO' '$H' && grep -qx 'AllowTcpForwarding no' '$H' && ! grep -q 'LogLevel VERBOSE' '$H'"
+ok "AIDE ignores the files Free-VPN regenerates" grep -qx '!/etc/freevpn/generated' "$H"
+ok "the original's MIT license is kept" grep -q '^# Permission is hereby granted, free of charge' "$H"
+banner=$(bash -c 'put(){ cat; }; pass(){ :; }; '"$(sed -n '/^do_banners() {/,/^}/p' "$H")"'; do_banners' | head -n4)
+case "$banner" in *logged*) fail "the banner still claims connections are logged" ;; *"| Disconnect IMMEDIATELY"*) pass "the banner renders, without claiming connections are logged" ;; *) fail "banner" "$banner" ;; esac
+ok "...and every line of the box is the same width" test "$(printf '%s\n' "$banner" | awk '{ print length }' | sort -u | wc -l)" = 1
+# The original's harsh traits, put back into the edition: each must be caught
+sed -e 's|^    skip "firewall: Free-VPN.*|    do_firewall|' -e 's|^LogLevel INFO$|LogLevel VERBOSE|' \
+    -e 's|^    skip "logging: kept in RAM.*|    if have auditd; then enable_service auditd; fi|' "$H" > "$T/harsh-script"
+ok "a script with an input-dropping firewall, disk logging and VERBOSE SSH is too harsh (3 reasons)" test "$(reasons "$T/harsh-script" | grep -c .)" = 3
+UP=$ROOT/../Linux-Hardening-Script/hardening-script
+if [ -f "$UP" ]; then
+    ok "the original (your local clone) is detected as too harsh" test -n "$(reasons "$UP")"
+    # Every line the edition drops from the original is one of the intended changes
+    # (tests/fixtures/hardening-removed-lines.txt); anything else means the two drifted apart
+    removed=$(diff <(sed '/^# ---/,$d' "$UP") <(sed '/^# ---/,$d' "$H") | sed -n 's/^< //p')
+    ok "the edition differs from your clone of the original only where intended" \
+        test "$removed" = "$(cat "$ROOT/tests/fixtures/hardening-removed-lines.txt")"
+fi
+
+section "Coexisting with Linux-Hardening-Script's firewall"
+if command -v iptables >/dev/null 2>&1; then
+    ip link set lo up
+    iptables -P INPUT DROP
+    ( . "$LIB/common"; freevpn_load; freevpn_iptables_compat; freevpn_iptables_compat )
+    ok "an input-dropping iptables firewall gets exactly 2 Free-VPN accept rules (idempotent)" test "$(iptables -S INPUT | grep -c free-vpn)" = 2
+    ok "...WireGuard from the LAN only, and nothing for I2P" bash -c "iptables -S INPUT | grep free-vpn | grep -q -- '-s 192.168.1.0/24 .*--dport 51820' && ! iptables -S INPUT | grep free-vpn | grep -q 23456"
+    ok "the rules admit the VPN interface and the WireGuard port only" bash -c "iptables -S INPUT | grep -q -- '-i freevpn .*free-vpn' && iptables -S INPUT | grep -q -- '--dport 51820 .*free-vpn'"
+    iptables -I INPUT 1 -i enp0s25 -p tcp --dport 23456 -m comment --comment free-vpn -j ACCEPT
+    iptables -I INPUT 1 -i enp0s25 -p udp --dport 51820 -m comment --comment free-vpn -j ACCEPT
+    ( . "$LIB/common"; freevpn_load; freevpn_iptables_compat )
+    ok "rules an earlier version added (WireGuard from anywhere, I2P peers) are removed" test "$(iptables -S INPUT | grep -c free-vpn)" = 2
+    iptables -F INPUT; iptables -P INPUT ACCEPT
+    ( . "$LIB/common"; freevpn_load; freevpn_iptables_compat )
+    ok "no rules are added when iptables does not drop input" test "$(iptables -S INPUT | grep -c free-vpn)" = 0
+fi
+
+section "Init packages"
+mkdir -p "$T/repo"
+cp -r "$ROOT/tools" "$ROOT/files" "$T/repo/"
+bash "$T/repo/tools/generate-init-packages" >/dev/null
+ok "the committed init files match the generator's table" diff -r "$PKG" "$T/repo/files/freevpn-packages"
+missing=""
+for f in $(grep -rhoE '/usr/local/lib/freevpn(-client)?/[a-z]+' "$PKG"/*-init-* | sort -u); do
+    found=0
+    for p in "$PKG"/*/; do [ -e "$p${f#/}" ] && found=1; done
+    [ "$found" = 1 ] || missing+=" $f"
+done
+ok "every command an init file runs exists in a package${missing:+ (missing:$missing)}" test -z "$missing"
+for init in systemd openrc runit dinit s6; do
+    n=$(find "$PKG/freevpn-init-$init" -type f | wc -l)
+    c=$(find "$PKG/freevpn-client-init-$init" -type f | wc -l)
+    ok "$init: gateway and client service files present ($n + $c)" test "$n" -gt 0 -a "$c" -gt 0
+done
+ok "systemd: the firewall is ordered before the network" grep -qx 'Before=network-pre.target shutdown.target' "$PKG/freevpn-init-systemd/etc/systemd/system/freevpn-firewall.service"
+ok "systemd: Tor requires the firewall and WireGuard" grep -qx 'Requires=freevpn-firewall.service freevpn-wireguard.service' "$PKG/freevpn-init-systemd/etc/systemd/system/freevpn-tor.service"
+ok "OpenRC: the firewall comes before the network" grep -q 'before net NetworkManager' "$PKG/freevpn-init-openrc/etc/init.d/freevpn-firewall"
+ok "OpenRC: Tor is supervised and respawned" bash -c "grep -qx 'supervisor=supervise-daemon' '$PKG/freevpn-init-openrc/etc/init.d/freevpn-tor' && grep -qx 'respawn_max=0' '$PKG/freevpn-init-openrc/etc/init.d/freevpn-tor'"
+ok "dinit: the firewall comes before NetworkManager" grep -qx 'before = NetworkManager' "$PKG/freevpn-init-dinit/etc/dinit.d/freevpn-firewall"
+ok "dinit: Tor restarts without limit" bash -c "grep -qx 'restart = true' '$PKG/freevpn-init-dinit/etc/dinit.d/freevpn-tor' && grep -qx 'restart-limit-count = 0' '$PKG/freevpn-init-dinit/etc/dinit.d/freevpn-tor'"
+ok "s6: Tor depends on the firewall and WireGuard" bash -c "test -e '$PKG/freevpn-init-s6/etc/s6/sv/freevpn-tor/dependencies.d/freevpn-firewall' && test -e '$PKG/freevpn-init-s6/etc/s6/sv/freevpn-tor/dependencies.d/freevpn-wireguard'"
+ok "s6: service types" bash -c "[ \"\$(cat '$PKG/freevpn-init-s6/etc/s6/sv/freevpn-firewall/type')\" = oneshot ] && [ \"\$(cat '$PKG/freevpn-init-s6/etc/s6/sv/freevpn-tor/type')\" = longrun ]"
+
+section "upgrade: packages, then the newest Free-VPN, then a reboot"
+S=$T/stub; mkdir -p "$S"
+cat > "$S/pacman" <<'EOF'
+#!/bin/sh
+echo "pacman $*" >> "$CALLS"
+findmnt -n -o FSTYPE --mountpoint "$PKGCACHE" | tail -n1 > "$CALLS.cache"
+case "$1" in -Q|-Qq) exit 1 ;; esac
+[ -z "${PACMAN_FAIL:-}" ]
+EOF
+cat > "$S/pacman-conf" <<'EOF'
+#!/bin/sh
+[ "$1" = CacheDir ] && echo "$PKGCACHE/"
+EOF
+cat > "$S/reboot" <<'EOF'
+#!/bin/sh
+echo reboot >> "$CALLS"
+EOF
+printf '#!/bin/sh\nexit 0\n' > "$S/modprobe"
+printf '#!/bin/sh\nexit 0\n' > "$S/curl"
+printf '#!/bin/sh\nexit 0\n' > "$S/sleep"
+chmod +x "$S"/*
+# A stand-in for the Free-VPN repository: its sync records that it ran
+R=$T/remote; mkdir -p "$R/files/freevpn-installer"
+cat > "$R/files/freevpn-installer/sync" <<'EOF'
+#!/bin/bash
+echo "sync from $(cd "$(dirname "$0")/../.." && pwd)" >> "$CALLS"
+[ -z "${SYNC_FAIL:-}" ]
+EOF
+chmod +x "$R/files/freevpn-installer/sync"
+git -C "$R" init -q && git -C "$R" add -A && git -C "$R" -c user.email=t@example.invalid -c user.name=t commit -q -m test
+rev=$(git -C "$R" rev-parse --short HEAD)
+echo "FREEVPN_REPO=$R" >> "$FREEVPN_CONF"
+# Installed layout: common (root-lib) and updates (root-base) share one directory
+L=$T/lib; mkdir -p "$L"
+cp "$LIB"/* "$PKG"/freevpn-root-base/usr/local/lib/freevpn/* "$L/"
+export PKGCACHE=$T/pkgcache
+fill_cache() {
+    mkdir -p "$PKGCACHE/download-abc"
+    : > "$PKGCACHE/tor-0.4.9-1-x86_64.pkg.tar.zst"; : > "$PKGCACHE/tor-0.4.9-1-x86_64.pkg.tar.zst.sig"
+    : > "$PKGCACHE/download-abc/partial"; : > "$PKGCACHE/not-a-package"
+}
+up() { CALLS=$T/calls PATH=$S:$PATH FREEVPN_LIB=$L FREEVPN_RETRY_DELAY=0 bash "$FREEVPN_BIN" upgrade "$@" > "$T/upgrade.out" 2>&1; }
+: > "$T/calls"; fill_cache
+if up; then pass "upgrade succeeds"; else fail "upgrade" "$(tail -n 6 "$T/upgrade.out" | tr '\n' '|')"; fi
+ok "the first change to the system is the full upgrade (pacman -Syu; queries aside)" bash -c "grep -m1 '^pacman -S' '$T/calls' | grep -q 'pacman -Syu'"
+ok "then the newest commit's own sync does the installing, from a copy in RAM" grep -qx "sync from $FREEVPN_RAM/sync" "$T/calls"
+ok "the package update happens before the sync" bash -c "[ \$(grep -n 'pacman -Syu' '$T/calls' | head -n1 | cut -d: -f1) -lt \$(grep -n '^sync' '$T/calls' | cut -d: -f1) ]"
+ok "and it always ends with a reboot, after the sync" test "$(tail -n1 "$T/calls")" = reboot
+ok "...with a 3-second notice" grep -qx 'Upgrade complete. Rebooting in 3 seconds...' "$T/upgrade.out"
+ok "the downloaded copy is gone" test ! -e "$FREEVPN_RAM/sync"
+ok "pacman's downloaded packages are deleted" bash -c "test ! -e '$PKGCACHE/tor-0.4.9-1-x86_64.pkg.tar.zst' && test ! -e '$PKGCACHE/tor-0.4.9-1-x86_64.pkg.tar.zst.sig' && test ! -e '$PKGCACHE/download-abc'"
+ok "...and everything else in the cache directory: no package archive is kept" test ! -e "$PKGCACHE/not-a-package"
+ok "pacman downloads into RAM (a tmpfs only the upgrade sees)" test "$(cat "$T/calls.cache")" = tmpfs
+ok "...which is gone afterwards" test -z "$(findmnt -n --mountpoint "$PKGCACHE")"
+ok "the upgrade time is recorded" test -s "$FREEVPN_STATE/last-update"
+ok "the result is recorded on disk for the status line (the reboot clears RAM)" test "$(cat "$FREEVPN_STATE/last-upgrade")" = ok
+ok "the synced commit is logged" bash -c "grep -q 'syncing to Free-VPN $rev' '$T/upgrade.out' '$FREEVPN_RAM/log/freevpn.log' 2>/dev/null"
+: > "$T/calls"
+ok "upgrade takes no options" not up --auto
+ok "...and does nothing when given one" test ! -s "$T/calls"
+: > "$T/calls"; fill_cache
+ok "a failed package update stops the upgrade" not env PACMAN_FAIL=1 bash -c "CALLS=$T/calls PATH=$S:\$PATH FREEVPN_LIB=$L FREEVPN_RETRY_DELAY=0 bash '$FREEVPN_BIN' upgrade"
+ok "...before any sync (no partial upgrade)" not grep -q '^sync' "$T/calls"
+ok "...and without a reboot (a half-finished pacman run might not boot)" not grep -qx reboot "$T/calls"
+ok "...and the status line will say so" grep -q '^failed: the package update' "$FREEVPN_STATE/last-upgrade"
+sed -i "s|^FREEVPN_REPO=.*|FREEVPN_REPO=$T/missing-repo|" "$FREEVPN_CONF"
+: > "$T/calls"
+ok "an unreachable repository does not fail the upgrade (packages are still updated)" up
+ok "...nothing is synced" not grep -q '^sync' "$T/calls"
+ok "...the server still reboots into the new packages" test "$(tail -n1 "$T/calls")" = reboot
+ok "...and the status line will say Free-VPN was not downloaded" grep -q 'could not be downloaded' "$FREEVPN_STATE/last-upgrade"
+sed -i "s|^FREEVPN_REPO=.*|FREEVPN_REPO=$R|" "$FREEVPN_CONF"
+: > "$T/calls"
+SYNC_FAIL=1 up
+ok "a failed sync still reboots, and is recorded" bash -c "test \"\$(tail -n1 '$T/calls')\" = reboot && grep -q 'the sync to Free-VPN $rev failed' '$FREEVPN_STATE/last-upgrade'"
+ok "the upgrade command is a plain alias of freevpn upgrade" grep -qx 'exec /usr/local/bin/freevpn upgrade "$@"' "$PKG/freevpn-root-base/usr/local/bin/upgrade"
+ok "freevpn update is gone (one command does it all)" bash -c "! grep -q '^    update)' '$FREEVPN_BIN' && ! grep -q 'cmd_update' '$FREEVPN_BIN'"
+out=$(FREEVPN_REPO="ftp://x" freevpn_validate)
+case "$out" in *FREEVPN_REPO*) pass "a non-https repository is refused" ;; *) fail "FREEVPN_REPO validation" "$out" ;; esac
+
+section "Weekly upgrade timing (watchdog)"
+WD=$PKG/freevpn-root-base/usr/local/lib/freevpn/watchdog
+# Runs check_updates from the watchdog with a fake clock, hour and Tor; prints "launched" if it starts the upgrade
+weekly() {
+    local age_days=$1 hour=$2 pct=${3:-100} auto=${4:-1} tried=${5:-0}
+    (
+        eval "$(sed -n '/^check_updates() {/,/^}/p' "$WD")"
+        AUTO_UPDATE=$auto AUTO_REBOOT_HOUR=4 last_update_try=$tried
+        T0=2000000000
+        now() { echo "$T0"; }
+        date() { if [ "$1" = +%-H ]; then echo "$hour"; else command date "$@"; fi; }
+        tor_bootstrap_percent() { echo "$pct"; }
+        freevpn_log() { :; }
+        launch_upgrade() { echo launched; }
+        mkdir -p "$T/wd"; FREEVPN_STATE=$T/wd
+        echo $(( T0 - age_days * 86400 - 60 )) > "$FREEVPN_STATE/last-update"
+        check_updates
+    )
+}
+ok "after a week, the upgrade runs at the quiet hour (4:00)" test "$(weekly 7 4)" = launched
+ok "...and not at another hour" test -z "$(weekly 7 13)"
+ok "a server that missed it catches up at any hour after 8 days" test "$(weekly 8 13)" = launched
+ok "not before a week has passed" test -z "$(weekly 6 4)"
+ok "not while Tor is not ready (it downloads through Tor)" test -z "$(weekly 9 4 60)"
+ok "not when automatic upgrades are off" test -z "$(weekly 9 4 100 0)"
+ok "a failed attempt is retried after 6 hours, not straight away" test -z "$(weekly 9 4 100 1 $((2000000000 - 3600)))"
+ok "the weekly run is the same plain upgrade" bash -c "grep -q '/usr/local/bin/upgrade$' '$WD' && ! grep -q 'upgrade --' '$WD'"
+ok "nothing is left waiting for a reboot hour (every upgrade reboots)" not grep -rq 'reboot-pending' "$PKG" "$ROOT/files/freevpn-installer" "$ROOT/verify"
+
+section "Checks after every boot (watchdog)"
+VB=$T/vb; mkdir -p "$VB/lib" "$VB/log" "$VB/ram"
+printf '#!/bin/bash\nprintf "checks\\n\\e[1mResult:\\e[0m 7 passed, 0 failed, 1 warnings, 0 skipped\\n"\n' > "$VB/lib/verify"; chmod +x "$VB/lib/verify"
+after_boot() {
+    (
+        eval "$(sed -n '/^check_after_boot() {/,/^}/p' "$WD")"
+        FREEVPN_LIB=$VB/lib FREEVPN_LOG=$VB/log FREEVPN_RAM=$VB/ram boot_check_done=0 TOR_PCT=$1
+        check_after_boot
+        echo "done=$boot_check_done"
+    )
+}
+ok "not before Tor is up" test "$(after_boot 40)" = done=0
+ok "once Tor is up, it starts the checks once" test "$(after_boot 100)" = done=1
+for _ in $(seq 1 50); do [ -s "$VB/ram/verify-result" ] && break; sleep 0.1; done
+ok "the result line is kept in RAM for the status line, without colours" grep -qx 'Result: 7 passed, 0 failed, 1 warnings, 0 skipped' "$VB/ram/verify-result"
+ok "after a watchdog restart they do not run again (once per boot)" test "$(after_boot 100)" = done=1
+ok "the installer installs verify for it (phase 4, and every sync)" bash -c "grep -q '^    install_verify' '$ROOT/files/freevpn-installer/phase4-automation' && grep -q '^    install_verify' '$ROOT/files/freevpn-installer/sync'"
+
+section "Login status line"
+( . "$LIB/common"; freevpn_load; echo "abc1234 $(date +%s)" > "$FREEVPN_STATE/commit"; date +%s > "$FREEVPN_STATE/last-update"; echo ok > "$FREEVPN_STATE/last-upgrade"; freevpn_write_status 100 )
+st=$(cat "$FREEVPN_RAM/status")
+case "$st" in *"Free-VPN  Tor 100%  |  0 devices connected  |  updated today (Free-VPN abc1234)"*) pass "status: Tor, connected devices, last update and commit" ;; *) fail "status line" "$st" ;; esac
+case "$st" in *"!"*) fail "status: a note although everything is fine" "$st" ;; *) pass "status: no notes when the last upgrade and the checks went fine" ;; esac
+case "$st" in *"'upgrade' updates everything and reboots"*) pass "status: tells the admin how to update" ;; *) fail "upgrade hint" "$st" ;; esac
+( . "$LIB/common"; freevpn_load
+  echo "packages updated, but Free-VPN could not be downloaded (stays at abc1234)" > "$FREEVPN_STATE/last-upgrade"
+  echo "Result: 70 passed, 2 failed, 0 warnings, 0 skipped" > "$FREEVPN_RAM/verify-result"
+  freevpn_write_status 100 )
+st=$(cat "$FREEVPN_RAM/status")
+case "$st" in *"last upgrade: packages updated, but Free-VPN could not be downloaded"*) pass "status: a problem with the last upgrade is shown" ;; *) fail "last upgrade not shown" "$st" ;; esac
+case "$st" in *"check after boot: Result: 70 passed, 2 failed"*) pass "status: failed checks after boot are shown" ;; *) fail "check after boot not shown" "$st" ;; esac
+echo ok > "$FREEVPN_STATE/last-upgrade"; rm -f "$FREEVPN_RAM/verify-result"
+ok "the status is readable by any login (counts only, no addresses)" test "$(stat -c %a "$FREEVPN_RAM/status")" = 644
+ok "the login hook prints it for interactive shells only" bash -c "grep -q 'case \$- in' '$PKG/freevpn-root-base/etc/profile.d/freevpn-status.sh'"
+
+section "Sync"
+out=$(FREEVPN_INIT=systemd FREEVPN_ETC=$T/none FREEVPN_CONF=$T/none/gateway.conf FREEVPN_KEYS=$T/none/keys "$ROOT/files/freevpn-installer/sync" 2>&1)
+case "$out" in *"no Free-VPN installation to sync"*) pass "sync refuses a machine without Free-VPN" ;; *) fail "sync without installation" "$(printf '%s' "$out" | tail -n2)" ;; esac
+ok "sync installs the RAM overlay and enables it for the reboot" bash -c "grep -q 'install_freevpn_package freevpn-root-overlay' '$ROOT/files/freevpn-installer/sync' && grep -q 'services=\"freevpn-overlay ' '$ROOT/files/freevpn-installer/sync'"
+ok "the installer enables the RAM overlay for the next boot without starting it (the install must reach the disk)" bash -c "grep -q '^    add_service freevpn-overlay' '$ROOT/files/freevpn-installer/phase4-automation' && ! grep -q 'enable_and_start.*freevpn-overlay' '$ROOT/files/freevpn-installer/phase'*"
+ok "the installer and upgrade write to the disk, not to the RAM overlay" bash -c "grep -q '^freevpn_on_disk' '$ROOT/installer' && grep -B2 '^        cmd_upgrade' '$PKG/freevpn-root-base/usr/local/bin/freevpn' | grep -q freevpn_on_disk"
+ok "sync restarts nothing (the upgrade's reboot starts everything)" not grep -qE 'freevpn_service restart|enable_and_start' "$ROOT/files/freevpn-installer/sync"
+
+section "RAM overlay: the whole system runs from RAM (in a private mount namespace)"
+EO=$PKG/freevpn-root-overlay/usr/local/bin/overlay
+O=$T/eo
+mkdir -p "$O"/{tmp,root,srv/freevpn,usr/bin,etc/freevpn/peers,etc/ssh} "$O/var/log" "$O/var/tmp" "$O/var/lib/freevpn" \
+         "$O/var/cache/pacman/pkg" "$O/var/cache/man" "$O/home/alice/.ssh" "$O/home/bob" "$O/home/svc"
+: > "$O/var/cache/pacman/pkg/tor-1-x86_64.pkg.tar.zst"; : > "$O/var/cache/man/index.db"
+echo key > "$O/home/alice/.ssh/authorized_keys"; echo old > "$O/home/alice/notes"; echo boot > "$O/var/log/pacman.log"
+echo disk > "$O/etc/hostname"; echo bin > "$O/usr/bin/tool"
+cat > "$O/passwd" <<EOF
+root:x:0:0::$O/root:/bin/bash
+svc:x:900:900::$O/home/svc:/usr/bin/nologin
+alice:x:1000:1000::$O/home/alice:/bin/bash
+bob:x:1001:1001::$O/home/bob:/bin/bash
+carol:x:1002:1002::$O/home/carol:/bin/bash
+EOF
+chown 1001:1001 "$O/home/bob" 2>/dev/null
+cat > "$T/eo-env" <<EOF
+. '$EO'
+TMP_DIR=$O/tmp VAR_TMP_DIR=$O/var/tmp VAR_CACHE_DIR=$O/var/cache
+OVERLAY_BASE=$O/ram_overlay LOWER_ROOT=$O/lower RUN_DIR=$O/run STATE_FILE=$O/run.state
+DAEMON_PIDFILE=$O/run.pid LOG_FILE=$O/eo.log PASSWD_FILE=$O/passwd CLEAN_INTERVAL=1
+OVERLAY_DIRS=("$O/etc" "$O/usr" "$O/var" "$O/home" "$O/root")
+KEEP_ON_DISK=("$O/etc/freevpn" "$O/var/lib/freevpn" "$O/etc/missing")
+init_paths; validate_config; mkdir -p "\$RUN_DIR"
+EOF
+eo() { bash -c ". '$T/eo-env'; $*" >> "$T/eo.out" 2>&1; }
+fs_at() { findmnt -n -o FSTYPE --mountpoint "$1" 2>/dev/null | tail -n1; }
+src_at() { findmnt -n -o SOURCE --mountpoint "$1" 2>/dev/null | tail -n1; }
+eo start_overlay
+ok "starts at once, without waiting for a login" grep -qx active "$O/run.state"
+ok "/etc, /usr, /var, /home and /root are RAM overlays" bash -c "for d in etc usr var home root; do s=\$(findmnt -n -o FSTYPE,SOURCE --mountpoint '$O/'\$d | tail -n1); case \"\$s\" in overlay*ramoverlay*) ;; *) exit 1 ;; esac; done"
+ok "/tmp, /var/tmp and /var/cache are tmpfs, on top of the /var overlay" bash -c "for d in tmp var/tmp var/cache; do [ \"\$(findmnt -n -o FSTYPE --mountpoint '$O/'\$d | tail -n1)\" = tmpfs ] || exit 1; done"
+ok "...nosuid and nodev" bash -c "findmnt -n -o OPTIONS --mountpoint '$O/tmp' | tail -n1 | grep -q nosuid && findmnt -n -o OPTIONS --mountpoint '$O/tmp' | tail -n1 | grep -q nodev"
+ok "what /var/cache held is gone from view (RAM is empty at boot)" test ! -e "$O/var/cache/man/index.db"
+ok "...pacman's cache too: no package archive is kept, it lives in RAM" bash -c "test ! -e '$O/var/cache/pacman/pkg/tor-1-x86_64.pkg.tar.zst' && test -z \"\$(findmnt -n --mountpoint '$O/var/cache/pacman')\""
+ok "/srv is not overlaid (served data, such as I2PSnark's downloads, stays on disk)" test -z "$(fs_at "$O/srv")"
+ok "the disk copies show through (settings, programs, old notes, boot-time logs)" bash -c "grep -qx disk '$O/etc/hostname' && grep -qx bin '$O/usr/bin/tool' && grep -qx old '$O/home/alice/notes' && grep -qx boot '$O/var/log/pacman.log'"
+echo new >> "$O/home/alice/notes"; echo shell > "$O/home/alice/.bash_history"; echo login > "$O/var/log/wtmp"; echo hist > "$O/root/.bash_history"
+echo changed > "$O/etc/hostname"; echo implant > "$O/usr/bin/implant"; echo state > "$O/var/lib/random"
+rm -f "$O/var/log/pacman.log"
+ok "what is written in /home never reaches the disk" bash -c "grep -qx old '$O/lower$O/home/alice/notes' && ! grep -q new '$O/lower$O/home/alice/notes' && test ! -e '$O/lower$O/home/alice/.bash_history'"
+ok "...nor in /etc, /usr, /var and /root (nothing changed while it runs survives a reboot)" bash -c "grep -qx disk '$O/lower$O/etc/hostname' && test ! -e '$O/lower$O/usr/bin/implant' && test ! -e '$O/lower$O/var/lib/random' && test ! -e '$O/lower$O/var/log/wtmp' && test ! -e '$O/lower$O/root/.bash_history'"
+ok "deleting in RAM leaves the disk copy alone (nothing is synced back)" bash -c "test ! -e '$O/var/log/pacman.log' && test -e '$O/lower$O/var/log/pacman.log'"
+echo peer > "$O/etc/freevpn/peers/alice.peer"; echo ok > "$O/var/lib/freevpn/last-upgrade"
+ok "keys, peers and upgrade state stay on disk (KEEP_ON_DISK)" bash -c "grep -qx peer '$O/lower$O/etc/freevpn/peers/alice.peer' && grep -qx ok '$O/lower$O/var/lib/freevpn/last-upgrade'"
+ok "...a path that does not exist is skipped" test ! -e "$O/lower$O/etc/missing"
+echo key2 >> "$O/home/alice/.ssh/authorized_keys"
+ok "~/.ssh stays on disk: new SSH keys survive reboots" grep -qx key2 "$O/lower$O/home/alice/.ssh/authorized_keys"
+ok "a missing ~/.ssh is created on disk first (bob, root)" bash -c "test -d '$O/lower$O/home/bob/.ssh' && test -d '$O/lower$O/root/.ssh' && test \"\$(stat -c %a '$O/lower$O/home/bob/.ssh')\" = 700"
+ok "...and bound to disk" bash -c "[ \"\$(findmnt -n -o FSTYPE --mountpoint '$O/home/bob/.ssh' | tail -n1)\" != overlay ] && [ -n \"\$(findmnt -n --mountpoint '$O/root/.ssh')\" ]"
+ok "a missing home is created on disk (carol, added while the overlay was up)" test -d "$O/lower$O/home/carol/.ssh"
+ok "system accounts are left alone" test ! -e "$O/lower$O/home/svc/.ssh"
+out=$(unshare --mount --propagation private bash -c ". '$T/eo-env'; RAMOVERLAY_PRIVATE=1 RAMOVERLAY_PWD='$O/home/alice' cli_ondisk sh -c 'cat notes; echo installed > \"$O/usr/bin/newtool\"'" 2>&1)
+ok "overlay ondisk: a command sees the disk itself, where it is started" test "$out" = old
+ok "...and what it installs reaches the disk" grep -qx installed "$O/lower$O/usr/bin/newtool"
+ok "...while the running system keeps its RAM mounts" bash -c "[ \"\$(findmnt -n -o SOURCE --mountpoint '$O/usr' | tail -n1)\" = 'ramoverlay${O//\//_}_usr' ] && grep -qx new <(tail -n1 '$O/home/alice/notes')"
+# Stale files: old and closed go; new, or old but open, stay; pacman's cache (other filesystem) stays
+: > "$O/tmp/old"; : > "$O/tmp/new"; : > "$O/var/tmp/held"
+touch -d '10 minutes ago' "$O/tmp/old" "$O/var/tmp/held"
+exec 7<"$O/var/tmp/held"
+eo cleanup_stale_files
+exec 7<&-
+ok "files in tmpfs older than 5 minutes that nothing has open are deleted" test ! -e "$O/tmp/old"
+ok "...new ones and open ones stay" bash -c "test -e '$O/tmp/new' && test -e '$O/var/tmp/held'"
+n_before=$(findmnt -rn | grep -c "$O")
+eo start_overlay
+ok "a restarted daemon adopts the mounts instead of stacking new ones" bash -c "[ \"\$(findmnt -rn | grep -c '$O')\" = $n_before ] && grep -q 'Adopting' '$T/eo.out'"
+ok "...and what is in RAM is still there" grep -qx shell "$O/home/alice/.bash_history"
+bash -c ". '$T/eo-env'; main" >> "$T/eo.out" 2>&1 &
+eo_pid=$!
+for _ in $(seq 1 50); do [ -s "$O/run.pid" ] && break; sleep 0.1; done
+out=$(bash -c ". '$T/eo-env'; main" 2>&1)
+case "$out" in *"Another instance holds"*) pass "a second copy exits: one daemon at a time" ;; *) fail "second instance" "$out" ;; esac
+kill -TERM "$eo_pid"; wait "$eo_pid" 2>/dev/null
+ok "stopping the daemon leaves the RAM mounts in place (they go at power-off)" bash -c "[ \"\$(findmnt -rn | grep -c '$O')\" = $n_before ] && test ! -e '$O/run.pid'"
+ok "status reports every mount" bash -c ". '$T/eo-env'; cli_status" 
+out=$(bash -c ". '$T/eo-env'; cli_status" 2>&1)
+case "$out" in *FAIL*"daemon"*|*daemon*FAIL*) pass "...and that the daemon is stopped" ;; *) fail "status after stop" "$out" ;; esac
+case "$out" in *"$O/home"*PASS*"never written back"*) pass "...and the overlays as never written back" ;; *) fail "status overlays" "$out" ;; esac
+ok "it carries its GPLv3 notice and license text" bash -c "grep -q 'GNU General Public License' '$EO' && test -s '$PKG/freevpn-root-overlay/usr/local/share/licenses/overlay/LICENSE'"
+ok "the server's overlay covers /etc /usr /opt /var /home /root, not /srv or /boot" bash -c "for d in /etc /usr /opt /var /home /root; do grep -qx \"    \\\"\$d\\\"\" '$EO' || exit 1; done; ! grep -qxE '    \"/(srv|boot)\"' '$EO'"
+ok "...and keeps keys, peers, the tunnel, network settings and upgrade state on disk" bash -c "for d in /etc/freevpn /etc/wireguard /etc/NetworkManager/system-connections /var/lib/freevpn; do grep -q \"^    \\\"\$d\\\"\" '$EO' || exit 1; done"
+ok "its disk view is outside every overlaid directory" grep -q '^LOWER_ROOT="/run/' "$EO"
+ok "systemd: the overlay starts early, before the network" bash -c "grep -qx 'DefaultDependencies=no' '$PKG/freevpn-init-systemd/etc/systemd/system/freevpn-overlay.service' && grep -qx 'ExecStart=/usr/local/bin/overlay' '$PKG/freevpn-init-systemd/etc/systemd/system/freevpn-overlay.service'"
+ok "OpenRC: a command without arguments gets no command_args" bash -c "grep -qx 'command=/usr/local/bin/overlay' '$PKG/freevpn-init-openrc/etc/init.d/freevpn-overlay' && ! grep -q command_args '$PKG/freevpn-init-openrc/etc/init.d/freevpn-overlay'"
+ok "runit, dinit and s6 run it" bash -c "grep -qx 'exec /usr/local/bin/overlay' '$PKG/freevpn-init-runit/etc/runit/sv/freevpn-overlay/run' && grep -qx 'command = /usr/local/bin/overlay' '$PKG/freevpn-init-dinit/etc/dinit.d/freevpn-overlay' && test -x '$PKG/freevpn-init-s6/etc/s6/sv/freevpn-overlay/run'"
+
+section "Asks for the password by itself (no sudo to type)"
+# As an unprivileged user, with stand-ins: a doas that is not set up (not setuid) and a sudo
+# that prints what it was asked to run. Nothing real is ever asked for a password.
+E=$T/elev; mkdir -p "$E/bin"; cp -a "$ROOT" "$E/repo" 2>/dev/null; rm -rf "$E/repo/.git"
+printf '#!/bin/sh\necho "doas $*"\n' > "$E/bin/doas"
+printf '#!/bin/sh\necho "sudo $*"\n' > "$E/bin/sudo"
+chmod -R a+rX "$E"; chmod 755 "$E/bin/doas" "$E/bin/sudo"
+as_user() { setpriv --reuid=65534 --regid=65534 --clear-groups -- env -i HOME=/ PATH="$E/bin:/usr/bin:/bin" "$@" 2>&1; }
+ER=$E/repo
+out=$(as_user bash -c "cd '$ER' && ./installer")
+ok "the installer asks for the password and runs again as root" test "$out" = "sudo ./installer"
+out=$(as_user bash -c "cd '$ER' && ./client-installer")
+ok "so does the client installer" test "$out" = "sudo ./client-installer"
+out=$(as_user bash -c "cd '$ER' && bash installer")
+ok "...also when started as: bash installer" test "$out" = "sudo ./installer"
+out=$(as_user bash -c "cd '$ER' && ./verify --phase 3")
+ok "verify does the same" test "$out" = "sudo ./verify --phase 3"
+FB=$ER/files/freevpn-packages/freevpn-root-base/usr/local/bin/freevpn
+out=$(as_user env FREEVPN_LIB="$ER/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn" "$FB" peer add alice)
+ok "freevpn does the same (freevpn peer add alice)" test "$out" = "sudo $FB peer add alice"
+out=$(as_user env FREEVPN_LIB="$ER/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn" "$FB" help)
+case "$out" in *"freevpn status"*) pass "...but not for its help" ;; *) fail "freevpn help as a user" "$out" ;; esac
+FO=$ER/files/freevpn-packages/freevpn-root-overlay/usr/local/bin/overlay
+out=$(as_user "$FO" status)
+ok "overlay status does the same" test "$out" = "sudo $FO status"
+ok "a doas that is not set up is passed over for sudo" bash -c "! grep -q '^doas' <<< '$out'"
+ok "every admin command uses it" bash -c "grep -q 'freevpn_as_root' '$ROOT/installer' && grep -q 'freevpn_as_root' '$ROOT/client-installer' && grep -q 'freevpn_as_root' '$ROOT/verify' && grep -q 'freevpn_as_root' '$PKG/freevpn-root-client/usr/local/bin/freevpn-client'"
+ok "no message tells the admin to type sudo" bash -c "! grep -rn 'sudo \(\./\|freevpn\)' '$ROOT/installer' '$ROOT/client-installer' '$ROOT/verify' '$ROOT/files/freevpn-installer' '$PKG/freevpn-root-base' '$PKG/freevpn-root-lib' '$PKG/freevpn-root-client'"
+
+section "Two installers, no options: the server (DESKTOP or LAPTOP) and the client"
+IN=$T/inst; mkdir -p "$IN"
+inst() { (cd "$IN" && FREEVPN_INIT=systemd HOME=$IN bash "$ROOT/installer" "$@" 2>&1); }
+cinst() { (cd "$IN" && FREEVPN_INIT=systemd HOME=$IN bash "$ROOT/client-installer" "$@" 2>&1); }
+out=$(printf '9\n' | inst); rc=$?
+case "$out" in *"Select a Free-VPN Server"*"1. DESKTOP"*"2. LAPTOP"*) pass "the server installer asks only: DESKTOP or LAPTOP" ;; *) fail "installer menu" "$out" ;; esac
+case "$out" in *"Enter 1 or 2"*"Nothing was changed"*) [ "$rc" = 1 ] && pass "a wrong number asks again; no answer changes nothing" || fail "no answer exit code $rc" "$out" ;; *) fail "wrong choice" "$out" ;; esac
+for o in --phase --yes --reconfigure --force --no-verify x.conf; do
+    out=$(inst "$o"); rc=$?
+    [ "$rc" = 2 ] || { fail "installer $o was accepted" "$out"; continue; }
+done
+pass "the server installer takes no options (--phase, --yes, --reconfigure, --force, --no-verify, a file)"
+out=$(cinst --allow-lan); rc=$?
+[ "$rc" = 2 ] && pass "nor does the client installer (no --allow-lan, --uninstall or --yes)" || fail "client-installer --allow-lan" "$out"
+ok "the server installer keeps no client code" not grep -qE 'kill switch|CONF_FILE|wgval' "$ROOT/installer"
+ok "the choice is remembered for every upgrade (/etc/freevpn/hardware)" bash -c "grep -q 'FREEVPN_HARDWARE\" > \"\$FREEVPN_ETC/hardware\"' '$ROOT/files/freevpn-installer/phase1-network' && grep -q 'FREEVPN_ETC/hardware' '$ROOT/files/freevpn-installer/sync'"
+laptop() { ( . "$ROOT/files/freevpn-installer/lib"; FREEVPN_LIB=$LIB; . "$LIB/common"; . "$ROOT/files/freevpn-installer/phase1-network"; FREEVPN_ETC=$IN/etc; "$@"; is_laptop ) ; }
+mkdir -p "$IN/etc"; echo laptop > "$IN/etc/hardware"
+ok "...LAPTOP makes it a laptop server" laptop true
+echo desktop > "$IN/etc/hardware"
+ok "...DESKTOP a desktop one, whatever the hardware says" not laptop true
+rm -f "$IN/etc/hardware"
+ok "...and the installer's choice wins over the file" laptop export FREEVPN_HARDWARE=laptop
+echo "not a client file" > "$IN/freevpn-test.conf"
+out=$(cinst)
+case "$out" in *"using the client file $IN/freevpn-test.conf"*"is not a WireGuard client configuration"*) pass "the client installer finds the client file the server made and checks it" ;; *) fail "client file found" "$out" ;; esac
+printf '[Interface]\nPrivateKey = a\nAddress = 10.66.0.2/32\nDNS = 10.66.0.1\n[Peer]\nPublicKey = b\nEndpoint = 192.168.1.2:51820\nAllowedIPs = 0.0.0.0/0\n' > "$IN/freevpn-test.conf"
+out=$(cinst)
+case "$out" in *"has no PresharedKey"*) pass "a client file without a preshared key is refused (it would not be quantum-resistant)" ;; *) fail "client file without PSK" "$out" ;; esac
+rm -f "$IN/freevpn-test.conf"
+out=$(cinst)
+case "$out" in *"No client file"*"freevpn peer show NAME"*"no client file given. Nothing was changed"*) pass "without a client file it says how to make one" ;; *) fail "client without a file" "$out" ;; esac
+ok "it always deletes the installed client file (it holds the private key)" grep -q '^    shred -u "$CONF_FILE"' "$ROOT/client-installer"
+ok "it never opens the local network outside the tunnel" grep -qx 'ALLOW_LAN=""' "$ROOT/client-installer"
+ok "no old setup command is left (setup, desktop-setup)" bash -c "test -x '$ROOT/installer' && test -x '$ROOT/client-installer' && test ! -e '$ROOT/setup' && test ! -e '$ROOT/desktop-setup'"
+ok "no message names an old command or option" bash -c "! grep -rnI 'desktop-setup\|\./setup\b\|installer --\|pick 2\. DESKTOP' '$ROOT' --exclude-dir=.git --exclude-dir=tests"
+
+section "Torrents through I2P only, on every VPN device"
+ini() { bash -c "eval \"\$(sed -n '/^ini_set() {/,/^}/p' '$ROOT/client-installer')\"; ini_set \"\$@\"" _ "$@"; }
+Q=$T/qbt.conf
+printf '[Preferences]\nGeneral\\Locale=en\n\n[BitTorrent]\nSession\\DHTEnabled=true\nSession\\Port=6881\n\n[Network]\nProxy\\Type=0\n' > "$Q"
+ini "$Q" BitTorrent 'Session\DHTEnabled' false
+ini "$Q" BitTorrent 'Session\I2P\Enabled' true
+ok "qBittorrent: an existing setting is changed in place (DHT off)" bash -c "grep -qx 'Session\\\\DHTEnabled=false' '$Q' && ! grep -qx 'Session\\\\DHTEnabled=true' '$Q'"
+ok "...a missing one is added to its section, other sections stay" bash -c "awk '/^\\[BitTorrent\\]/{s=1;next} /^\\[/{s=0} s' '$Q' | grep -qx 'Session\\\\I2P\\\\Enabled=true' && grep -qx 'Proxy\\\\Type=0' '$Q' && grep -qx 'General\\\\Locale=en' '$Q'"
+: > "$T/qbt-new.conf"; ini "$T/qbt-new.conf" BitTorrent 'Session\I2P\MixedMode' false; ini "$T/qbt-new.conf" BitTorrent 'Session\I2P\Port' 7656
+ok "...and a new file gets the section once" test "$(cat "$T/qbt-new.conf")" = "$(printf '[BitTorrent]\nSession\\I2P\\MixedMode=false\nSession\\I2P\\Port=7656')"
+ok "the client installer sets I2P only: SAM on the server, no mixed mode, no DHT, PeX or local discovery" bash -c "for k in 'I2P\\\\Enabled true' 'I2P\\\\MixedMode false' 'DHTEnabled false' 'PeXEnabled false' 'LSDEnabled false' 'I2P\\\\Port 7656'; do grep -q \"^Session\\\\\\\\\$k\" '$ROOT/client-installer' || exit 1; done"
+ok "the firewall lets every peer reach the SAM bridge, on the VPN address only" grep -q 'ip daddr $WG_ADDR tcp dport { $I2P_PROXY_PORT, $I2P_SAM_PORT } accept' "$PKG/freevpn-root-firewall/etc/freevpn/nftables/gateway.nft"
+
+section "No microphone, no camera, quantum-resistant SSH"
+NM=$PKG/freevpn-root-base/etc/modprobe.d/90-freevpn-no-mic-camera.conf
+ok "the sound and video-capture cores cannot load (so no microphone or camera driver can)" bash -c "for m in soundcore snd videodev uvcvideo snd_usb_audio; do grep -qx \"install \$m /bin/false\" '$NM' || exit 1; done"
+line=$( . "$ROOT/files/freevpn-installer/lib"; . "$ROOT/files/freevpn-installer/phase3-security"; freevpn_kernel_params )
+case "$line" in *"module_blacklist=bluetooth,"*",soundcore,snd,videodev,uvcvideo "*) pass "...blocked on the kernel command line too" ;; *) fail "mic/camera module_blacklist" "$line" ;; esac
+ok "phase 1 and every sync remove them" bash -c "grep -q '^    remove_mic_and_camera' '$ROOT/files/freevpn-installer/phase1-network' && grep -q '^    remove_mic_and_camera' '$ROOT/files/freevpn-installer/sync'"
+SD=$PKG/freevpn-root-firewall/etc/ssh/sshd_config.d/05-freevpn.conf
+kex=$(awk '$1 == "KexAlgorithms" { print $2 }' "$SD")
+case ",$kex," in *,curve25519*|*,diffie*|*,ecdh*|,,) fail "SSH key exchange is not quantum-resistant only" "$kex" ;; *mlkem768x25519-sha256*) pass "SSH key exchange: hybrid ML-KEM / NTRU Prime only ($kex)" ;; *) fail "SSH kex" "$kex" ;; esac
+ok "SSH uses no RSA: Ed25519 host key and user keys only" bash -c "grep -qx 'HostKeyAlgorithms ssh-ed25519' '$SD' && grep -qx 'HostKey /etc/ssh/ssh_host_ed25519_key' '$SD' && ! grep -i 'rsa' '$SD' | grep -qv '^#'"
+if command -v sshd >/dev/null 2>&1; then
+    printf 'HostKey %s/hk\n' "$T" > "$T/sshd_test.conf"; ssh-keygen -q -t ed25519 -N '' -f "$T/hk"
+    sed '/^HostKey /d' "$SD" >> "$T/sshd_test.conf"
+    # As an unprivileged user: in this test's namespace sshd's own directories are not root's
+    chown 65534:65534 "$T/hk" "$T/sshd_test.conf"; chmod a+x "$T"
+    ok "...and this OpenSSH accepts the settings" setpriv --reuid=65534 --regid=65534 --clear-groups -- sshd -t -f "$T/sshd_test.conf"
+fi
+ok "the RSA and ECDSA host keys are deleted" grep -q 'rm -f /etc/ssh/ssh_host_rsa_key' "$ROOT/files/freevpn-installer/phase3-security"
+ok "every peer gets a preshared key (quantum-resistant WireGuard)" grep -q '^    psk=$(wg genpsk)' "$PKG/freevpn-root-base/usr/local/bin/freevpn"
+
+section "Power button and shutdown: quick, clean, every init system"
+SV=$PKG/freevpn-root-base/usr/local/lib/freevpn/svc
+PW=$T/power; mkdir -p "$PW/bin" "$PW/sys/event0/device/capabilities" "$PW/sys/event1/device/capabilities" "$PW/sys/event2/device/capabilities"
+# ACPI power button: only KEY_POWER (bit 116); a keyboard without one; a keyboard with one
+echo "10000000000000 0" > "$PW/sys/event0/device/capabilities/key"
+echo "3803078f800d001 feffffdfffefffff fffffffffffffffe" > "$PW/sys/event1/device/capabilities/key"
+echo "fffffffffffffffe" > "$PW/sys/event2/device/capabilities/key"
+pk() { bash -c "FREEVPN_LIB='$LIB'; . '$LIB/common'; freevpn_log() { :; }; eval \"\$(sed -n '/^has_power_key() {/,/^}/p;/^powerkey_watch() {/,/^}/p' '$SV')\"; $*"; }
+ok "the ACPI power button is found by its power key" pk has_power_key "$PW/sys/event0"
+ok "...and a keyboard with a power key" pk has_power_key "$PW/sys/event1"
+ok "...but not a keyboard without one" not pk has_power_key "$PW/sys/event2"
+# Input events as the kernel writes them: 24 bytes, type 1 (EV_KEY), code 116 (KEY_POWER), value 1
+ev() { python3 -c "import struct,sys; sys.stdout.buffer.write(b''.join(struct.pack('<qqHHi',0,0,t,c,v) for t,c,v in [$1]))"; }
+ev "(1,30,1),(1,30,0),(1,116,0)" > "$PW/other"
+ev "(1,30,1),(1,116,1),(1,116,0),(1,116,1)" > "$PW/press"
+out=$(pk "freevpn_poweroff() { echo POWEROFF; }; powerkey_watch '$PW/other'")
+ok "other keys and a released power key do nothing" test -z "$out"
+out=$(pk "freevpn_poweroff() { echo POWEROFF; }; powerkey_watch '$PW/press'")
+ok "pressing the power button shuts down" bash -c "grep -qx POWEROFF <<< '$out'"
+for c in systemctl openrc-shutdown runit-init dinitctl s6-linux-init-shutdown poweroff sync; do
+    printf '#!/bin/sh\necho "%s $*" >> "%s/calls"\n' "$c" "$PW" > "$PW/bin/$c"; chmod +x "$PW/bin/$c"
+done
+po() { rm -rf "$PW/run" "$PW/calls"; ( PATH=$PW/bin:$PATH; FREEVPN_LIB=$LIB; . "$LIB/common"; FREEVPN_INIT=$1
+        eval "$(sed -n '/^freevpn_poweroff() {/,/^}/p' "$LIB/common" | sed "s|/run/freevpn|$PW/run|g")"; freevpn_poweroff; freevpn_poweroff ); grep -v '^sync' "$PW/calls"; }
+ok "systemd: systemctl poweroff" test "$(po systemd)" = "systemctl poweroff"
+ok "OpenRC: openrc-shutdown --poweroff now" test "$(po openrc)" = "openrc-shutdown --poweroff now"
+ok "runit: runit-init 0" test "$(po runit)" = "runit-init 0"
+ok "dinit: dinitctl shutdown" test "$(po dinit)" = "dinitctl shutdown"
+ok "s6: s6-linux-init-shutdown -p now" test "$(po s6)" = "s6-linux-init-shutdown -p now"
+ok "...each once, however often the button is pressed, after syncing the disk" bash -c "po() { :; }; test \"\$(grep -c . '$PW/calls')\" = 2 && head -n1 '$PW/calls' | grep -qx 'sync '"
+printf '#!/bin/sh\nexit 1\n' > "$PW/bin/dinitctl"
+ok "...falling back to poweroff if the init's own command fails" test "$(po dinit)" = "poweroff "
+ok "the power button service runs on every init system" bash -c "for f in freevpn-init-systemd/etc/systemd/system/freevpn-powerkey.service freevpn-init-runit/etc/runit/sv/freevpn-powerkey/run freevpn-init-dinit/etc/dinit.d/freevpn-powerkey freevpn-init-s6/etc/s6/sv/freevpn-powerkey/run; do grep -q 'svc powerkey run' '$PKG/'\$f || exit 1; done; grep -qx 'command_args=\"powerkey run\"' '$PKG/freevpn-init-openrc/etc/init.d/freevpn-powerkey'"
+ok "...and is enabled by the installer and every sync" bash -c "grep -q 'freevpn-powerkey' '$ROOT/files/freevpn-installer/phase4-automation' && grep -q 'freevpn-powerkey' '$ROOT/files/freevpn-installer/sync'"
+ok "logind and elogind also power off on the power button, inhibitors or not" bash -c "for f in systemd elogind; do grep -qx 'HandlePowerKey=poweroff' '$PKG/freevpn-root-base/etc/'\$f/logind.conf.d/90-freevpn.conf && grep -qx 'PowerKeyIgnoreInhibited=yes' '$PKG/freevpn-root-base/etc/'\$f/logind.conf.d/90-freevpn.conf || exit 1; done"
+ok "services stop quickly (no stop timeout over 20 seconds)" bash -c "! grep -hE '^TimeoutStopSec=' '$PKG'/freevpn-init-systemd/etc/systemd/system/*.service | grep -qvE '=([0-9]|1[0-9]|20)\$'"
+SD=$ER/files/freevpn-packages/freevpn-root-base/usr/local/bin/shutdown
+out=$(as_user env FREEVPN_LIB="$ER/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn" "$SD")
+ok "shutdown asks for the password and runs again as root" test "$out" = "sudo $SD"
+printf '#!/bin/sh\necho "real shutdown $*"\n' > "$PW/bin/realshutdown"; chmod +x "$PW/bin/realshutdown"
+out=$(sed 's|/usr/bin/shutdown /usr/sbin/shutdown /sbin/shutdown|'"$PW"'/bin/realshutdown|' "$PKG/freevpn-root-base/usr/local/bin/shutdown" > "$PW/shutdown"; bash "$PW/shutdown" -r now)
+ok "...with options (as other programs call it) the system's own shutdown runs" test "$out" = "real shutdown -r now"
+ok "the watchdog's low-battery shutdown and freevpn wipe use the same clean shutdown" bash -c "grep -q 'freevpn_poweroff' '$PKG/freevpn-root-base/usr/local/lib/freevpn/watchdog' && grep -q '^        freevpn_poweroff' '$PKG/freevpn-root-base/usr/local/bin/freevpn'"
+
+section "Files renamed since an earlier version are removed"
+D3=$T/root3
+mkdir -p "$D3/etc/sysctl.d" "$D3/usr/local/bin" "$D3/usr/local/share/licenses/oldname" "$D3/usr/local/share/licenses/other"
+: > "$D3/etc/sysctl.d/70-freevpn-oldname.conf"; : > "$D3/etc/sysctl.d/70-freevpn-laptop.conf"; : > "$D3/etc/sysctl.d/99-mine.conf"
+printf '#!/bin/bash\n# oldname, Free-VPN edition\n' > "$D3/usr/local/bin/oldname"
+printf '#!/bin/bash\n# my own script\n' > "$D3/usr/local/bin/mine"
+cp "$PKG/freevpn-root-base/usr/local/bin/freevpn" "$D3/usr/local/bin/freevpn"
+cp "$PKG/freevpn-root-overlay/usr/local/share/licenses/overlay/LICENSE" "$D3/usr/local/share/licenses/oldname/LICENSE"
+echo "another license" > "$D3/usr/local/share/licenses/other/LICENSE"
+( . "$ROOT/files/freevpn-installer/lib"; FREEVPN_DESTDIR=$D3 remove_renamed_files >/dev/null )
+ok "a Free-VPN sysctl file this version does not ship is removed" test ! -e "$D3/etc/sysctl.d/70-freevpn-oldname.conf"
+ok "...one it ships, and anyone else's, stay" bash -c "test -e '$D3/etc/sysctl.d/70-freevpn-laptop.conf' && test -e '$D3/etc/sysctl.d/99-mine.conf'"
+ok "a program carrying Free-VPN's name that it no longer ships is removed" test ! -e "$D3/usr/local/bin/oldname"
+ok "...its current programs and the admin's own stay" bash -c "test -e '$D3/usr/local/bin/freevpn' && test -e '$D3/usr/local/bin/mine'"
+ok "a copy of a license it ships, under an old name, is removed with its directory" test ! -e "$D3/usr/local/share/licenses/oldname"
+ok "...other licenses stay" test -e "$D3/usr/local/share/licenses/other/LICENSE"
+ok "sync and the installer both clean up" bash -c "grep -q '^    remove_renamed_files' '$ROOT/files/freevpn-installer/sync' && grep -q '^    remove_renamed_files' '$ROOT/files/freevpn-installer/phase1-network'"
+
+section "A generic project"
+u=U; u+=LU; e=ephem; e+=eral
+ok "no file names another project's tooling" test -z "$(find "$ROOT" -path "$ROOT/.git" -prune -o -iname "*$u*" -print -o -iname "*$e*" -print)"
+ok "...and no file mentions it" bash -c "! grep -rIlw --exclude-dir=.git -e '$u' '$ROOT' && ! grep -rIli --exclude-dir=.git -e '$e' '$ROOT'"
+
+section "Emergency wipe"
+ok "wipe refuses without --yes" not bash "$FREEVPN_BIN" wipe
+echo secret > "$FREEVPN_RAM/clients/marker.conf"
+bash "$FREEVPN_BIN" wipe --yes --no-poweroff >/dev/null 2>&1
+ok "wipe destroys the server key" test ! -e "$FREEVPN_KEYS/server.key"
+ok "wipe destroys every user" test -z "$(ls -A "$FREEVPN_PEERS")"
+ok "wipe destroys the I2P login" test ! -e "$FREEVPN_ETC/i2p/console.auth"
+ok "wipe clears the RAM state" test -z "$(ls -A "$FREEVPN_RAM")"
+
+section "Syntax of every script"
+bad="" n_scripts=0
+while IFS= read -r f; do
+    case "$(head -n1 "$f")" in
+        '#!'*openrc-run*) sh -n "$f" 2>/dev/null || bad+=" $f" ;;
+        '#!'*bash*|'#!'*/sh*) bash -n "$f" 2>/dev/null || bad+=" $f"; n_scripts=$((n_scripts + 1)) ;;
+    esac
+done < <(find "$ROOT" -type f -not -path '*/.git/*' -not -path '*/fixtures/*' -not -name '*.md' -not -name '*.py')
+ok "bash/sh syntax of $n_scripts scripts${bad:+ (errors:$bad)}" test -z "$bad"
+ok "no script has a .sh ending (run as they are: installer, client-installer, verify, sync)" test -z "$(find "$ROOT" -name '*.sh' -not -name freevpn-status.sh -not -path '*/.git/*')"
+ok "python helpers parse" python3 -I -c "import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]" "$ROOT/tests/netns/probe.py" "$ROOT/tests/netns/fake_services.py"
+
+printf '\n\e[1m%d passed, %d failed\e[0m\n' "$PASSED" "$FAILED"
+[ "$FAILED" -eq 0 ]

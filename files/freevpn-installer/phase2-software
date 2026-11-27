@@ -1,0 +1,81 @@
+#!/bin/bash
+# Phase 2: WireGuard, Tor (with bridges), I2P with I2PSnark, and nftables, configured but
+# not yet locked down. Sourced by the installer; needs lib, common and updates.
+
+ensure_users() {
+    id tor &>/dev/null || useradd -r -M -d /var/lib/tor -s /usr/bin/nologin -U tor
+    id i2p &>/dev/null || useradd -r -M -d /nonexistent -s /usr/bin/nologin -U i2p
+}
+
+transfer_instructions() {
+    local name=$1
+    bold "Move $name's configuration to the device now. It is kept only in RAM, until the next reboot:"
+    info "Linux desktop:  freevpn peer show $name > /path/to/usb-stick/freevpn-$name.conf"
+    info "                then on the desktop: ./client-installer"
+    info "Phone:          freevpn peer show $name --qr    (scan it with the WireGuard app)"
+    info "After a reboot: freevpn peer rekey $name        (makes a new key and file)"
+}
+
+phase2() {
+    local first services
+    bold "=== Phase 2: WireGuard, Tor, bridges, I2P, I2PSnark and nftables ==="
+    freevpn_load
+    [ -n "$LAN_IFACE" ] || die "run phase 1 first"
+    careful_install wireguard-tools tor nftables curl ldns qrencode jq gnupg
+    [ "$I2P_ENABLED" = 1 ] && careful_install jre-openjdk-headless
+    ensure_users
+
+    install_freevpn_package freevpn-root-lib
+    install_freevpn_package freevpn-root-base
+    install_freevpn_package freevpn-root-services
+    install_freevpn_package "freevpn-init-$INIT_SYSTEM"
+    check_freevpn_install
+    echo "$INIT_SYSTEM" > "$FREEVPN_ETC/init"
+    freevpn_load
+
+    # Bridge transports are installed even when bridges are off, so they can be switched on later
+    freevpn_install_pt || {
+        [ "$TOR_BRIDGES" = none ] || die "the bridge transports could not be installed, and TOR_BRIDGES=$TOR_BRIDGES needs them"
+        warn "the bridge transports could not be installed; bridges stay unavailable until: upgrade"
+    }
+    if [ "$TOR_BRIDGES" = custom ] && [ -z "$(freevpn_bridge_lines)" ]; then
+        warn "TOR_BRIDGES=custom but $FREEVPN_ETC/tor/bridges.txt has no bridge lines; add them with: freevpn bridges add 'LINE'"
+    fi
+
+    if [ "$I2P_ENABLED" = 1 ]; then
+        freevpn_install_i2p "$I2P_VERSION" || die "I2P could not be installed"
+        install -d -o i2p -g i2p -m 0750 "$I2PSNARK_DIR"
+    fi
+
+    # The gateway runs its own Tor and I2P; the distribution's services would fight over the ports
+    retire_service tor
+    retire_service i2prouter
+    [ "$INIT_SYSTEM" = systemd ] && retire_service "wg-quick@$WG_IFACE"
+
+    install -d -m 0700 "$FREEVPN_KEYS" "$FREEVPN_PEERS"
+    if [ ! -f "$FREEVPN_KEYS/server.key" ]; then
+        ( umask 077; wg genkey > "$FREEVPN_KEYS/server.key" )
+        info "generated the WireGuard server key"
+    fi
+
+    services="freevpn-firewall freevpn-wireguard freevpn-tor"
+    if [ "$I2P_ENABLED" = 1 ]; then
+        services+=" freevpn-i2p"
+    else
+        retire_service freevpn-i2p
+    fi
+    freevpn apply || die "freevpn apply failed"
+    # shellcheck disable=SC2086
+    enable_and_start $services
+
+    if [ -z "$(freevpn_peer_files)" ]; then
+        ask "Name of the first VPN client (an admin device, e.g. your desktop)" desktop
+        first=$REPLY
+        freevpn peer add "$first" --admin || die "could not add $first"
+        transfer_instructions "$first"
+    fi
+    if [ "$I2P_ENABLED" = 1 ] && [ ! -f "$FREEVPN_ETC/i2p/console.auth" ]; then
+        bold "I2P console / I2PSnark login (write it down, it is not shown again):"
+        freevpn console-password --random
+    fi
+}

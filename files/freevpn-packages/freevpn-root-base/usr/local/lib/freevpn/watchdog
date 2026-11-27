@@ -1,0 +1,223 @@
+#!/bin/bash
+# Free-VPN watchdog: keeps the gateway closed and the services working.
+#
+# Every WATCHDOG_INTERVAL seconds:
+#   - reloads the firewall if its table disappeared, and resets ip_forward / IPv6
+#   - brings WireGuard back if the interface is gone
+#   - after the LAN link comes back, asks Tor for fresh circuits
+#   - restarts Tor if it has not finished bootstrapping for 10 minutes while the link is up
+#   - restarts I2P if its console stops answering for 10 minutes
+#   - shuts down cleanly when running on battery below BATTERY_SHUTDOWN_PCT
+#   - every 6 hours, corrects the clock from an HTTPS Date header fetched through Tor
+#   - weekly, at AUTO_REBOOT_HOUR, runs "upgrade" (AUTO_UPDATE=1): packages, then the newest
+#     Free-VPN from its repository, then a reboot
+#   - once per boot, when Tor is up, runs verify's checks for the login status line
+#   - keeps the login status line (/run/freevpn/status) current
+# The init system restarts crashed processes; this covers the failures it cannot see.
+
+FREEVPN_LIB=${FREEVPN_LIB:-/usr/local/lib/freevpn}
+# shellcheck source=common
+. "$FREEVPN_LIB/common"
+freevpn_load
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+link_was_up=1
+link_down_since=0
+tor_bad_since=0
+i2p_bad_since=0
+last_time_sync=0
+last_update_try=0
+boot_check_done=0
+last_sysctl=0
+now() { date +%s; }
+
+lan_link_up() {
+    [ "$(cat "/sys/class/net/$LAN_IFACE/carrier" 2>/dev/null)" = 1 ] &&
+        ip -4 -o addr show dev "$LAN_IFACE" 2>/dev/null | grep -q " inet $LAN_IP/"
+}
+
+check_firewall() {
+    freevpn_firewall_required || return 0
+    if ! freevpn_firewall_loaded; then
+        freevpn_log watchdog "firewall table missing, reloading it"
+        freevpn_firewall_load || freevpn_log watchdog "firewall reload FAILED"
+    fi
+    if [ "$(cat /proc/sys/net/ipv4/ip_forward)" != 0 ]; then
+        freevpn_log watchdog "net.ipv4.ip_forward was switched on, switching it off"
+        echo 0 > /proc/sys/net/ipv4/ip_forward
+    fi
+    if [ -n "$LAN_IFACE" ] && [ "$(cat "/proc/sys/net/ipv6/conf/$LAN_IFACE/disable_ipv6" 2>/dev/null)" = 0 ]; then
+        freevpn_log watchdog "IPv6 was enabled on $LAN_IFACE, disabling it"
+        echo 1 > "/proc/sys/net/ipv6/conf/$LAN_IFACE/disable_ipv6"
+    fi
+}
+
+# Other tools (Linux-Hardening-Script, a system's own sysctl) can re-apply their settings and firewall
+check_system() {
+    freevpn_iptables_compat
+    [ $(( $(now) - last_sysctl )) -ge 300 ] || return 0
+    last_sysctl=$(now)
+    freevpn_apply_sysctl
+}
+
+check_wireguard() {
+    if ! ip link show "$WG_IFACE" >/dev/null 2>&1; then
+        freevpn_log watchdog "WireGuard interface $WG_IFACE is gone, restarting freevpn-wireguard"
+        freevpn_service restart freevpn-wireguard >/dev/null 2>&1 ||
+            "$FREEVPN_LIB/svc" wireguard start
+    fi
+}
+
+check_link() {
+    if lan_link_up; then
+        if [ "$link_was_up" = 0 ]; then
+            freevpn_log watchdog "LAN link back after $(( $(now) - link_down_since ))s; requesting new Tor circuits"
+            tor_control "SIGNAL ACTIVE" "SIGNAL NEWNYM" >/dev/null
+            if command -v nmcli >/dev/null 2>&1; then
+                nmcli -t -f NAME connection show --active 2>/dev/null | grep -qx freevpn-lan ||
+                    nmcli connection up freevpn-lan >/dev/null 2>&1
+            fi
+        fi
+        link_was_up=1
+    else
+        if [ "$link_was_up" = 1 ]; then
+            link_down_since=$(now)
+            freevpn_log watchdog "LAN link on $LAN_IFACE is down"
+        fi
+        link_was_up=0
+    fi
+}
+
+check_tor() {
+    local pct
+    freevpn_service_enabled freevpn-tor || return 0
+    pct=$(tor_bootstrap_percent)
+    TOR_PCT=$pct
+    if [ "$pct" = 100 ] || [ "$link_was_up" = 0 ]; then
+        tor_bad_since=0
+        return
+    fi
+    [ "$tor_bad_since" = 0 ] && tor_bad_since=$(now)
+    if [ $(( $(now) - tor_bad_since )) -ge 600 ]; then
+        freevpn_log watchdog "Tor stuck at ${pct}% bootstrap for 10 minutes, restarting freevpn-tor"
+        freevpn_service restart freevpn-tor >/dev/null 2>&1
+        tor_bad_since=0
+    fi
+}
+
+check_i2p() {
+    freevpn_service_enabled freevpn-i2p || return 0
+    # Any HTTP answer (401 with a console password) means the router is alive
+    if curl -s -o /dev/null --max-time 10 "http://127.0.0.1:$I2P_CONSOLE_PORT/"; then
+        i2p_bad_since=0
+        return
+    fi
+    [ "$i2p_bad_since" = 0 ] && i2p_bad_since=$(now)
+    if [ $(( $(now) - i2p_bad_since )) -ge 600 ]; then
+        freevpn_log watchdog "I2P console not answering for 10 minutes, restarting freevpn-i2p"
+        freevpn_service restart freevpn-i2p >/dev/null 2>&1
+        i2p_bad_since=0
+    fi
+}
+
+check_battery() {
+    local ac=0 bat="" cap s
+    [ "${BATTERY_SHUTDOWN_PCT:-0}" -gt 0 ] || return 0
+    for s in /sys/class/power_supply/*; do
+        [ -r "$s/type" ] || continue
+        case "$(cat "$s/type")" in
+            Mains) [ "$(cat "$s/online" 2>/dev/null)" = 1 ] && ac=1 ;;
+            Battery) bat=$s ;;
+        esac
+    done
+    [ -n "$bat" ] && [ "$ac" = 0 ] || return 0
+    cap=$(cat "$bat/capacity" 2>/dev/null) || return 0
+    if [ "$cap" -le "$BATTERY_SHUTDOWN_PCT" ]; then
+        freevpn_log watchdog "on battery at ${cap}%, shutting down cleanly"
+        freevpn_poweroff
+    fi
+}
+
+# Through Tor: the gateway's own TCP is redirected to Tor's TransPort by the firewall
+sync_time() {
+    local date_hdr remote local_now drift
+    [ $(( $(now) - last_time_sync )) -ge 21600 ] || return 0
+    [ "$(tor_bootstrap_percent)" = 100 ] || return 0
+    last_time_sync=$(now)
+    date_hdr=$(curl -sI --max-time 60 --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT" https://www.torproject.org/ |
+        tr -d '\r' | sed -n 's/^[Dd]ate: //p' | head -n1)
+    [ -n "$date_hdr" ] || return 0
+    remote=$(date -d "$date_hdr" +%s 2>/dev/null) || return 0
+    local_now=$(now)
+    drift=$(( remote - local_now ))
+    if [ "${drift#-}" -gt 120 ]; then
+        freevpn_log watchdog "clock off by ${drift}s, correcting it from the Tor network"
+        date -s "@$remote" >/dev/null && hwclock --systohc 2>/dev/null
+    fi
+}
+
+# Weekly, at the quiet hour: "upgrade" (packages, the newest Free-VPN, then a reboot). A server
+# that was off or offline at that hour catches up at any hour once 8 days have passed.
+# A failed attempt is retried after 6 hours.
+check_updates() {
+    local last t age
+    [ "$AUTO_UPDATE" = 1 ] || return 0
+    t=$(now)
+    last=$(cat "$FREEVPN_STATE/last-update" 2>/dev/null || echo 0)
+    age=$(( t - last ))
+    [ "$age" -ge 604800 ] || return 0
+    [ "$age" -ge 691200 ] || [ "$(date +%-H)" = "$AUTO_REBOOT_HOUR" ] || return 0
+    [ $(( t - last_update_try )) -ge 21600 ] || return 0
+    [ "$(tor_bootstrap_percent)" = 100 ] || return 0
+    last_update_try=$t
+    freevpn_log watchdog "weekly upgrade due, running: upgrade"
+    launch_upgrade
+}
+
+# The upgrade must outlive the watchdog, which the upgrade itself may restart. systemd would
+# kill everything in the watchdog's cgroup, so there it runs as its own transient unit.
+launch_upgrade() {
+    if [ "$(freevpn_init)" = systemd ] && command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --quiet --collect --unit="freevpn-upgrade-$(date +%s)" \
+            --property="StandardOutput=append:$FREEVPN_LOG/update.log" \
+            --property="StandardError=append:$FREEVPN_LOG/update.log" \
+            /usr/local/bin/upgrade
+    else
+        ( setsid /usr/local/bin/upgrade >> "$FREEVPN_LOG/update.log" 2>&1 < /dev/null & )
+    fi
+}
+
+# Once per boot, when Tor is up: verify's (non-disruptive) checks, so the login status line
+# says whether everything came back, after the weekly upgrade's reboot in particular.
+check_after_boot() {
+    [ "$boot_check_done" = 0 ] || return 0
+    if [ ! -x "$FREEVPN_LIB/verify" ] || [ -e "$FREEVPN_RAM/verify-result" ]; then
+        boot_check_done=1
+        return 0
+    fi
+    [ "${TOR_PCT:-}" = 100 ] || return 0
+    boot_check_done=1
+    ( setsid nice -n 10 bash -c '"$1/verify" > "$2/verify.log" 2>&1
+        tail -n1 "$2/verify.log" | sed "s/\x1b\[[0-9;]*m//g" > "$3/verify-result"' \
+        _ "$FREEVPN_LIB" "$FREEVPN_LOG" "$FREEVPN_RAM" < /dev/null > /dev/null 2>&1 & )
+}
+
+freevpn_log watchdog "started (interval ${WATCHDOG_INTERVAL}s)"
+trap 'freevpn_log watchdog "stopped"; exit 0' TERM INT
+
+while :; do
+    check_firewall
+    check_system
+    check_wireguard
+    check_link
+    check_tor
+    check_i2p
+    check_battery
+    sync_time
+    check_updates
+    check_after_boot
+    freevpn_write_status "${TOR_PCT:-}" 2>/dev/null
+    TOR_PCT=""
+    sleep "$WATCHDOG_INTERVAL" &
+    wait $!
+done

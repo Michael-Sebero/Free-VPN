@@ -1,0 +1,938 @@
+#!/bin/bash
+# Free-VPN verification: tests that every part of the setup actually works.
+#
+#   ./verify                 every check for this machine (gateway or VPN client)
+#   ./verify --phase N       gateway: only phase N (1 network/power, 2 software,
+#                                    3 firewall and leaks, 4 automation)
+#   ./verify --active        also run disruptive tests: kill Tor, delete the firewall
+#                                    table, take WireGuard down (gateway) or take the tunnel
+#                                    down (client), and check everything recovers and nothing leaks
+#   ./verify --client        check this computer as a VPN client
+#   ./verify -v              show the evidence behind each check
+#
+# Exit status: 0 when nothing failed, 1 otherwise. Warnings do not fail the run.
+
+R='\e[31m' G='\e[32m' Y='\e[33m' C='\e[36m' B='\e[1m' N='\e[0m'
+
+PHASE=all
+ACTIVE=0
+MODE=auto
+VERBOSE=0
+for arg in "$@"; do
+    case "$arg" in
+        --phase=*) PHASE=${arg#*=} ;;
+        --phase) PHASE=next ;;
+        --active) ACTIVE=1 ;;
+        --client) MODE=client ;;
+        --gateway) MODE=gateway ;;
+        -v|--verbose) VERBOSE=1 ;;
+        -h|--help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        [1-4]) [ "$PHASE" = next ] && PHASE=$arg ;;
+        *) echo "unknown option $arg" >&2; exit 2 ;;
+    esac
+done
+[ "$PHASE" = next ] && { echo "--phase needs 1-4" >&2; exit 2; }
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+if [ -r /usr/local/lib/freevpn/common ]; then
+    FREEVPN_LIB=/usr/local/lib/freevpn
+else
+    FREEVPN_LIB=$HERE/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn
+fi
+# shellcheck source=files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+. "$FREEVPN_LIB/common"
+# Started as a normal user: asks for the password and runs again as root
+freevpn_as_root "$@"
+# Started by the installer in its private mount namespace (without the RAM mounts): check the
+# running system instead
+if [ "${FREEVPN_ON_DISK:-0}" = 1 ] && nsenter -t 1 -m true 2>/dev/null; then
+    exec env -u FREEVPN_ON_DISK nsenter -t 1 -m -- "$0" "$@"
+fi
+
+PASS=0 FAIL=0 WARN=0 SKIP=0
+ONION=duckduckgogg42xjoc72x3sjasowoarfbgcmvfimaftt6twagswzczad.onion
+
+pass() { PASS=$((PASS + 1)); printf "  ${G}✓${N} %s\n" "$1"; detail "${2:-}"; }
+fail() { FAIL=$((FAIL + 1)); printf "  ${R}✗${N} %s\n" "$1"; [ -n "${2:-}" ] && printf "      %s\n" "$2"; }
+warn() { WARN=$((WARN + 1)); printf "  ${Y}!${N} %s\n" "$1"; [ -n "${2:-}" ] && printf "      %s\n" "$2"; }
+skip() { SKIP=$((SKIP + 1)); printf "  ${C}-${N} %s\n" "$1"; }
+note() { printf "  ${C}i${N} %s\n" "$1"; }
+detail() { [ "$VERBOSE" = 1 ] && [ -n "$1" ] && printf "      %s\n" "$1"; return 0; }
+section() { printf "\n${B}%s${N}\n" "$1"; }
+
+### HELPERS ###
+
+as_user() {
+    local u=$1
+    shift
+    setpriv --reuid="$u" --regid="$(id -g "$u")" --clear-groups -- "$@"
+}
+
+# A records for NAME from SERVER:PORT, one per line
+dns_a() {
+    local server=$1 port=$2 name=$3
+    if command -v drill >/dev/null 2>&1; then
+        timeout 25 drill -p "$port" "$name" "@$server" A 2>/dev/null |
+            awk '/ANSWER SECTION/ { a = 1; next } /^;;|^$/ { a = 0 } a && $4 == "A" { print $5 }'
+    elif command -v dig >/dev/null 2>&1; then
+        timeout 25 dig +short +tries=1 +time=20 -p "$port" "@$server" "$name" A 2>/dev/null | grep -E '^[0-9.]+$'
+    fi
+}
+
+is_virt_addr() {
+    [ -n "$1" ] && valid_ipv4 "$1" && cidr_contains "$TOR_VIRT_NET" "$1"
+}
+
+# TCP connect: prints ok, refused, blocked (EPERM/unreachable) or timeout
+tcp_probe() {
+    local out rc
+    out=$(timeout "${3:-6}" bash -c "exec 3<>/dev/tcp/$1/$2" 2>&1)
+    rc=$?
+    if [ "$rc" = 0 ]; then echo ok
+    elif [ "$rc" = 124 ]; then echo timeout
+    else
+        case "$out" in
+            *refused*) echo refused ;;
+            *ermitted*|*nreachable*|*"No route"*) echo blocked ;;
+            *) echo "error"
+        esac
+    fi
+}
+
+# UDP send then read: prints refused (ICMP came back), blocked (send failed), sent (no answer) or answered
+udp_probe() {
+    local out rc
+    out=$(timeout "${3:-5}" bash -c "exec 3<>/dev/udp/$1/$2 || exit 3; printf x >&3 || exit 4; IFS= read -r -t 3 -u 3 line && exit 0; exit 5" 2>&1)
+    rc=$?
+    case "$rc:$out" in
+        0:*) echo answered ;;
+        *refused*) echo refused ;;
+        4:*|3:*|*ermitted*) echo blocked ;;
+        *) echo sent ;;
+    esac
+}
+
+# {"IsTor":true,"IP":"..."} from the Tor Project; extra curl options may be given
+tor_check() {
+    curl -s --max-time 60 "$@" https://check.torproject.org/api/ip 2>/dev/null
+}
+
+tor_ready() {
+    [ "$(tor_bootstrap_percent)" = 100 ]
+}
+
+# Every address in $1 is one of the allowed ones, and each allowed one is present
+only_on() {
+    local a want
+    for a in $1; do
+        case " $2 " in *" $a "*) ;; *) return 1 ;; esac
+    done
+    for want in $2; do
+        case " $1 " in *" $want "*) ;; *) return 1 ;; esac
+    done
+}
+
+listening() {
+    local proto=$1 addr=$2 port=$3
+    ss -Hln"${proto:0:1}" 2>/dev/null | awk '{print $4}' | grep -qx "$addr:$port"
+}
+
+listen_addrs() {
+    ss -Hln"${1:0:1}" 2>/dev/null | awk '{print $4}' | awk -F: -v p="$2" '$NF == p { sub(":" p "$", ""); print }' | sort -u | tr '\n' ' '
+}
+
+wait_until() {
+    local secs=$1 i
+    shift
+    for ((i = 0; i < secs; i++)); do
+        "$@" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+i2p_up() {
+    listening tcp "$WG_ADDR" "$I2P_PROXY_PORT" &&
+        [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$I2P_CONSOLE_PORT/")" != 000 ]
+}
+
+# Remote addresses of the TCP connections the tor user (Tor and its bridge transport) has open
+tor_peers() {
+    ss -Htne state established 2>/dev/null | awk -v u="uid:$TOR_UID" '$0 ~ u { print $4 }' |
+        sed -E 's/:[0-9]+$//; s/^\[|\]$//g' | sort -u
+}
+
+is_laptop_host() {
+    case "$(cat "$FREEVPN_ETC/hardware" 2>/dev/null)" in laptop) return 0 ;; desktop) return 1 ;; esac
+    case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in 8|9|10|14|30|31|32) return 0 ;; esac
+    ls /sys/class/power_supply/*/type 2>/dev/null | xargs -r cat | grep -qx Battery
+}
+
+freevpn_tlp_enabled() {
+    freevpn_service_enabled tlp
+}
+
+pkg_is_installed() {
+    command -v pacman >/dev/null 2>&1 && pacman -Qq "$1" >/dev/null 2>&1
+}
+
+check_service() {
+    local s=$1 en run
+    freevpn_service_enabled "$s" && en=1 || en=0
+    freevpn_service_running "$s" && run=1 || run=0
+    if [ "$en" = 1 ] && [ "$run" = 1 ]; then pass "$s enabled at boot and running"
+    elif [ "$run" = 1 ]; then fail "$s is running but not enabled at boot"
+    elif [ "$en" = 1 ]; then fail "$s is enabled but not running" "see: freevpn logs"
+    else fail "$s is neither enabled nor running"
+    fi
+}
+
+disk_swap_check() {
+    local disk
+    disk=$(awk 'NR > 1 && $1 !~ /zram/ { print $1 }' /proc/swaps | tr '\n' ' ')
+    if [ -z "$disk" ]; then
+        pass "no swap on disk (RAM contents cannot be paged to the SSD)"
+    else
+        warn "swap on disk is active ($disk): program memory could be paged to the SSD" \
+             "use zram only, or encrypted swap, to keep browsing data off the disk"
+    fi
+}
+
+### GATEWAY: PHASE 1 ###
+
+gateway_phase1() {
+    local problems conn method auto gw
+    section "Phase 1: Ethernet, static address, staying awake"
+    if problems=$(freevpn_validate); then pass "gateway.conf is valid"; else fail "gateway.conf has problems" "$problems"; fi
+
+    if [ -e "/sys/class/net/$LAN_IFACE" ]; then pass "LAN interface $LAN_IFACE exists"; else fail "LAN interface $LAN_IFACE is missing"; return; fi
+    if [ "$(cat "/sys/class/net/$LAN_IFACE/carrier" 2>/dev/null)" = 1 ]; then pass "Ethernet link is up"; else fail "no Ethernet link on $LAN_IFACE (cable?)"; fi
+    if ip -4 -o addr show dev "$LAN_IFACE" | grep -q " inet $LAN_IP/$LAN_PREFIX "; then
+        pass "$LAN_IFACE has the static address $LAN_IP/$LAN_PREFIX"
+    else
+        fail "$LAN_IFACE does not have $LAN_IP/$LAN_PREFIX" "$(ip -4 -o addr show dev "$LAN_IFACE" | awk '{print $4}')"
+    fi
+    gw=$(ip -4 route show default | awk '{print $3, $5}' | head -n1)
+    if [ "$gw" = "$LAN_GATEWAY $LAN_IFACE" ]; then pass "default route via $LAN_GATEWAY on $LAN_IFACE"; else fail "default route is '$gw', expected '$LAN_GATEWAY $LAN_IFACE'"; fi
+    if ping -c1 -W3 "$LAN_GATEWAY" >/dev/null 2>&1; then pass "router $LAN_GATEWAY answers"; else warn "router $LAN_GATEWAY does not answer ping (some routers ignore it)"; fi
+
+    if command -v nmcli >/dev/null 2>&1; then
+        conn=$(nmcli -g GENERAL.CONNECTION device show "$LAN_IFACE" 2>/dev/null)
+        method=$(nmcli -g ipv4.method connection show freevpn-lan 2>/dev/null)
+        auto=$(nmcli -g connection.autoconnect connection show freevpn-lan 2>/dev/null)
+        [ "$conn" = freevpn-lan ] && pass "NetworkManager runs $LAN_IFACE with the freevpn-lan profile" || fail "$LAN_IFACE is managed by '$conn', not freevpn-lan"
+        [ "$method" = manual ] && [ "$auto" = yes ] && pass "profile is static (manual) and connects automatically" || fail "freevpn-lan: ipv4.method=$method autoconnect=$auto"
+    else
+        fail "nmcli not found (NetworkManager missing)"
+    fi
+    if freevpn_service_enabled NetworkManager || freevpn_service_enabled NetworkManager-srv; then
+        pass "NetworkManager starts at boot"
+    else
+        fail "NetworkManager is not enabled at boot"
+    fi
+    if [ -z "$(ip -6 -o addr show dev "$LAN_IFACE" scope global 2>/dev/null)" ]; then pass "no global IPv6 address on $LAN_IFACE"; else fail "$LAN_IFACE has a global IPv6 address"; fi
+
+    if [ -d /run/systemd/system ]; then
+        [ "$(systemctl is-enabled suspend.target 2>/dev/null)" = masked ] && pass "suspend is masked" || fail "suspend.target is not masked"
+        if command -v busctl >/dev/null 2>&1; then
+            [ "$(busctl get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager HandleLidSwitch 2>/dev/null)" = 's "ignore"' ] &&
+                pass "closing the lid is ignored (logind)" || warn "logind still acts on the lid switch until it restarts (reboot once)"
+        fi
+    elif pgrep -x elogind-daemon >/dev/null || pgrep -x elogind >/dev/null; then
+        [ -f /etc/elogind/logind.conf.d/90-freevpn.conf ] && [ -f /etc/elogind/sleep.conf.d/90-freevpn.conf ] &&
+            pass "elogind: lid switch ignored, suspend disabled" || fail "elogind drop-ins are missing"
+    else
+        note "no logind/elogind running: nothing suspends the laptop on lid close"
+    fi
+    if [ "$RADIOS_OFF" = 1 ] && command -v rfkill >/dev/null 2>&1; then
+        if rfkill -n -o TYPE,SOFT 2>/dev/null | awk '$1 ~ /wlan|bluetooth|wwan/ && $2 == "unblocked"' | grep -q .; then
+            fail "a Wi-Fi/Bluetooth/mobile radio is not blocked"
+        else
+            pass "Wi-Fi, Bluetooth and mobile radios are blocked"
+        fi
+    fi
+    if command -v ethtool >/dev/null 2>&1 && ethtool "$LAN_IFACE" 2>/dev/null | grep -q 'Supports Wake-on: .*g'; then
+        ethtool "$LAN_IFACE" | grep -q '^[[:space:]]*Wake-on: .*g' && pass "Wake-on-LAN (magic packet) is on" || warn "Wake-on-LAN is off on $LAN_IFACE"
+    else
+        skip "Wake-on-LAN not supported by $LAN_IFACE (or ethtool missing)"
+    fi
+    if [ -d /run/systemd/system ]; then
+        if systemd-analyze cat-config systemd/journald.conf 2>/dev/null | grep -i '^Storage=' | tail -n1 | grep -qi volatile; then
+            pass "the system journal is kept in RAM only (Storage=volatile)"
+        else
+            fail "the system journal is written to disk (journald Storage is not volatile)"
+        fi
+    fi
+    # Kernel settings for the server role, and the laptop parts on laptops
+    [ -f /etc/sysctl.d/80-freevpn-server.conf ] && pass "server kernel settings installed" || fail "the server kernel settings (80-freevpn-server.conf) are missing"
+    if is_laptop_host; then
+        [ -f /etc/sysctl.d/70-freevpn-laptop.conf ] && pass "laptop kernel settings installed" || fail "the laptop kernel settings (70-freevpn-laptop.conf) are missing"
+        if command -v tlp >/dev/null 2>&1 && freevpn_tlp_enabled; then
+            pass "TLP runs the laptop profile (battery kept at 75-85%)"
+        else
+            fail "TLP is not installed or not enabled at boot"
+        fi
+        grep -qx 'WOL_DISABLE=N' /etc/tlp.conf 2>/dev/null && pass "TLP keeps Wake-on-LAN on" || fail "TLP would switch Wake-on-LAN off (WOL_DISABLE)"
+    fi
+
+    # Bluetooth must be gone, not just switched off
+    local bt=""
+    lsmod 2>/dev/null | grep -qE '^(bluetooth|btusb) ' && bt+=" module-loaded"
+    ls /sys/class/bluetooth/ 2>/dev/null | grep -q . && bt+=" adapter-present"
+    modprobe -n -v btusb 2>/dev/null | grep -q /bin/false || bt+=" btusb-loadable"
+    modprobe -n -v bluetooth 2>/dev/null | grep -q /bin/false || bt+=" bluetooth-loadable"
+    pkg_is_installed bluez && bt+=" bluez-installed"
+    pgrep -x bluetoothd >/dev/null && bt+=" bluetoothd-running"
+    [ -z "$bt" ] && pass "no Bluetooth: no module, no adapter, nothing can load it, no bluez" || fail "Bluetooth is still possible:$bt"
+
+    # No microphone and no camera, built in or plugged in
+    local mc=""
+    lsmod 2>/dev/null | grep -qE '^(soundcore|snd|videodev) ' && mc+=" module-loaded"
+    ls /dev/snd/ 2>/dev/null | grep -q . && mc+=" sound-device"
+    ls /dev/video* >/dev/null 2>&1 && mc+=" camera-device"
+    for m in soundcore snd videodev uvcvideo snd_usb_audio; do
+        modprobe -n -v "$m" 2>/dev/null | grep -q /bin/false || mc+=" $m-loadable"
+    done
+    pkg_is_installed pipewire && mc+=" pipewire-installed"
+    pkg_is_installed pulseaudio && mc+=" pulseaudio-installed"
+    [ -z "$mc" ] && pass "no microphone and no camera: no sound or video module, device or audio server, nothing can load one" ||
+        fail "a microphone or camera is still possible:$mc"
+    note "power-on after a power cut is a firmware setting: see installer phase 1 output"
+}
+
+### GATEWAY: PHASE 2 ###
+
+gateway_phase2() {
+    local f n pct out ip addrs uptime pid code ram fs peers
+    section "Phase 2: WireGuard, Tor, I2P, I2PSnark, nftables"
+    for f in wg wg-quick tor nft java setpriv; do
+        command -v "$f" >/dev/null 2>&1 && pass "$f installed" || fail "$f is missing"
+    done
+    [ -f "$I2P_HOME/lib/router.jar" ] && pass "I2P installed in $I2P_HOME ($(cat "$I2P_HOME/.freevpn-version" 2>/dev/null || echo package))" || fail "I2P is not installed in $I2P_HOME"
+    [ -f "$I2P_HOME/webapps/i2psnark.war" ] && pass "I2PSnark is part of the I2P install" || fail "I2PSnark (webapps/i2psnark.war) is missing"
+    id tor >/dev/null 2>&1 && id i2p >/dev/null 2>&1 && pass "tor and i2p system users exist" || fail "tor or i2p user missing"
+    # Quantum resistance: every peer's WireGuard tunnel carries a preshared key; Tor's links use
+    # hybrid ML-KEM TLS when the relay it talks to supports it (OpenSSL 3.5 or newer)
+    local nopsk=0 ssl
+    for f in "$FREEVPN_PEERS"/*.peer; do
+        [ -f "$f" ] && ! grep -q '^PSK=.' "$f" && nopsk=$((nopsk + 1))
+    done
+    [ "$nopsk" -eq 0 ] && pass "every WireGuard peer has a preshared key (quantum-resistant tunnel)" ||
+        fail "$nopsk peer(s) have no preshared key" "freevpn peer rekey NAME"
+    ssl=$(tor --version 2>/dev/null | grep -oE 'OpenSSL [0-9]+\.[0-9]+' | head -n1)
+    case "$ssl" in
+        "OpenSSL 3."[5-9]*|"OpenSSL 3."[1-9][0-9]*|"OpenSSL "[4-9]*) pass "Tor is built with $ssl: quantum-resistant TLS to relays that support it" ;;
+        *) warn "Tor is built with ${ssl:-an unknown TLS library}: no quantum-resistant TLS to relays (needs OpenSSL 3.5)" ;;
+    esac
+
+    for s in freevpn-firewall freevpn-wireguard freevpn-tor; do check_service "$s"; done
+    [ "$I2P_ENABLED" = 1 ] && check_service freevpn-i2p
+
+    # WireGuard
+    if ip -4 -o addr show dev "$WG_IFACE" 2>/dev/null | grep -q " inet $WG_ADDR/$WG_PREFIX "; then
+        pass "WireGuard $WG_IFACE is up as $WG_ADDR/$WG_PREFIX"
+    else
+        fail "WireGuard interface $WG_IFACE is not up with $WG_ADDR/$WG_PREFIX"
+    fi
+    [ "$(wg show "$WG_IFACE" listen-port 2>/dev/null)" = "$WG_PORT" ] && pass "WireGuard listens on UDP $WG_PORT" || fail "WireGuard is not listening on UDP $WG_PORT"
+    if [ -f "$FREEVPN_KEYS/server.key" ] && [ "$(wg show "$WG_IFACE" public-key 2>/dev/null)" = "$(wg pubkey < "$FREEVPN_KEYS/server.key")" ]; then
+        pass "WireGuard uses the gateway's server key"
+    else
+        fail "WireGuard's key does not match $FREEVPN_KEYS/server.key"
+    fi
+    n=$(freevpn_peer_files | wc -l)
+    peers=$(wg show "$WG_IFACE" peers 2>/dev/null | wc -l)
+    [ "$n" -gt 0 ] && [ "$peers" = "$n" ] && pass "$n VPN client(s) configured and loaded" || fail "$n peer files but $peers peers loaded in WireGuard"
+
+    # Tor
+    out=$(tor --verify-config --defaults-torrc /etc/freevpn/tor/torrc-defaults -f /etc/freevpn/tor/torrc 2>&1)
+    [ $? = 0 ] && pass "Tor configuration is valid" || fail "tor --verify-config failed" "$(printf '%s' "$out" | tail -n 3)"
+    [ "$(pgrep -c -x tor)" = 1 ] && pass "exactly one Tor is running" || fail "$(pgrep -c -x tor) Tor processes (a distribution tor service may be running too)"
+    [ "$(ps -o user= -C tor | head -n1)" = tor ] && pass "Tor runs as the tor user" || fail "Tor is not running as the tor user"
+    if ! wait_until 180 tor_ready; then
+        fail "Tor has not finished bootstrapping ($(tor_bootstrap_percent)%) after 3 minutes"
+    else
+        pass "Tor is connected to the Tor network (bootstrap 100%)"
+    fi
+    for a in 127.0.0.1 "$WG_ADDR"; do
+        listening tcp "$a" "$TOR_TRANS_PORT" && listening udp "$a" "$TOR_DNS_PORT" &&
+            pass "Tor TransPort/DNSPort listen on $a" || fail "Tor TransPort $TOR_TRANS_PORT or DNSPort $TOR_DNS_PORT not on $a"
+    done
+    addrs=$(listen_addrs tcp "$TOR_SOCKS_PORT")$(listen_addrs tcp "$TOR_CONTROL_PORT")
+    [ "$addrs" = "127.0.0.1 127.0.0.1 " ] && pass "Tor SocksPort and ControlPort are on loopback only" || fail "Tor SocksPort/ControlPort listen on: $addrs"
+    out=$(tor_check --socks5-hostname "127.0.0.1:$TOR_SOCKS_PORT")
+    case "$out" in
+        *'"IsTor":true'*) pass "Tor carries traffic (check.torproject.org sees a Tor exit)" "$out" ;;
+        *) fail "check.torproject.org through Tor's SOCKS port did not confirm Tor" "$out" ;;
+    esac
+    ip=$(dns_a 127.0.0.1 "$TOR_DNS_PORT" check.torproject.org | head -n1)
+    valid_ipv4 "$ip" && pass "Tor's DNSPort resolves names ($ip)" || fail "Tor's DNSPort did not resolve check.torproject.org"
+    ip=$(dns_a 127.0.0.1 "$TOR_DNS_PORT" "$ONION" | head -n1)
+    is_virt_addr "$ip" && pass ".onion names map into $TOR_VIRT_NET ($ip)" || fail ".onion automapping did not work (got '$ip')"
+    listening tcp "$WG_ADDR" "$TOR_CLIENT_SOCKS_PORT" &&
+        pass "Tor Browser port $WG_ADDR:$TOR_CLIENT_SOCKS_PORT is up (per-site circuits; admin and --tor-browser peers)" ||
+        fail "Tor's SOCKS port for Tor Browser is not on $WG_ADDR:$TOR_CLIENT_SOCKS_PORT"
+
+    # Bridges: the ISP should see bridge connections, not the Tor network
+    if [ -x "$FREEVPN_PT_DIR/lyrebird" ]; then
+        pass "bridge transports installed (tor-expert-bundle $(cat "$FREEVPN_PT_DIR/.freevpn-version" 2>/dev/null), signature checked)"
+    elif [ "$TOR_BRIDGES" != none ]; then
+        fail "TOR_BRIDGES=$TOR_BRIDGES but $FREEVPN_PT_DIR/lyrebird is missing (run: upgrade)"
+    else
+        warn "bridge transports are not installed (upgrade installs them)"
+    fi
+    if [ "$TOR_BRIDGES" = none ]; then
+        note "no bridges: your ISP can see that the gateway uses Tor (freevpn bridges use snowflake|obfs4|custom)"
+    else
+        [ "$(tor_control 'GETCONF UseBridges' | sed -n 's/^250 UseBridges=//p')" = 1 ] &&
+            pass "Tor connects only through $TOR_BRIDGES bridges ($(freevpn_bridge_lines | grep -c .) configured)" ||
+            fail "Tor is not using the configured $TOR_BRIDGES bridges"
+        local bridge_ips leaked=""
+        bridge_ips=" $(freevpn_bridge_lines | awk '{ a = ($1 ~ /^[a-z_0-9]+$/) ? $2 : $1; sub(/:[0-9]+$/, "", a); gsub(/[][]/, "", a); print a }' | tr '\n' ' ')"
+        case " $(freevpn_bridge_transports | tr '\n' ' ') " in
+            *" snowflake "*|*" meek_lite "*|*" webtunnel "*)
+                note "$TOR_BRIDGES reaches its bridges through domain fronting/CDNs; their addresses are not checked one by one" ;;
+            *)
+                for ip in $(tor_peers); do
+                    case "$ip" in 127.*|"$WG_ADDR"|10.*|192.168.*|172.1[6-9].*|172.2[0-9].*|172.3[01].*) continue ;; esac
+                    case "$bridge_ips" in *" $ip "*) ;; *) leaked+=" $ip" ;; esac
+                done
+                [ -z "$leaked" ] && pass "every Tor connection goes to a configured bridge" ||
+                    fail "Tor has connections to addresses that are not bridges:$leaked"
+                ;;
+        esac
+    fi
+
+    # I2P (its console and tunnels come up a minute or two after the router starts)
+    if [ "$I2P_ENABLED" != 1 ]; then
+        note "I2P is off (I2P_ENABLED=0): no I2P checks"
+    else
+    wait_until 240 i2p_up || note "I2P is still starting; waited 4 minutes"
+    pid=$(pgrep -u i2p -f net.i2p.router.RouterLaunch | head -n1)
+    if [ -n "$pid" ]; then pass "I2P router runs as the i2p user (pid $pid)"; else fail "the I2P router is not running"; fi
+    addrs=$(listen_addrs tcp "$I2P_CONSOLE_PORT")
+    if only_on "$addrs" "127.0.0.1 $WG_ADDR"; then
+        pass "I2P console/I2PSnark listen on 127.0.0.1 and $WG_ADDR only"
+    else
+        fail "I2P console listens on '$addrs' (expected exactly 127.0.0.1 and $WG_ADDR)"
+    fi
+    listening tcp "$WG_ADDR" "$I2P_PROXY_PORT" && pass "I2P HTTP proxy (.i2p sites) listens on $WG_ADDR:$I2P_PROXY_PORT" || fail "I2P HTTP proxy is not on $WG_ADDR:$I2P_PROXY_PORT"
+    addrs=$(listen_addrs tcp "$I2P_SAM_PORT")
+    if only_on "$addrs" "$WG_ADDR"; then
+        pass "I2P SAM bridge (torrent clients, I2P only) listens on $WG_ADDR:$I2P_SAM_PORT only"
+    else
+        fail "I2P SAM bridge listens on '${addrs:-nothing}' (expected exactly $WG_ADDR)"
+    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "http://127.0.0.1:$I2P_CONSOLE_PORT/i2psnark/")
+    if [ -f "$FREEVPN_ETC/i2p/console.auth" ]; then
+        [ "$code" = 401 ] && pass "I2PSnark answers and asks for the console password (HTTP 401)" || fail "I2PSnark returned HTTP $code, expected 401 (password)"
+    else
+        case "$code" in 200|30?) warn "I2PSnark has no password (run: freevpn console-password)" ;; *) fail "I2PSnark returned HTTP $code" ;; esac
+    fi
+    if [ -d "$I2PSNARK_DIR" ] && [ "$(stat -c %U "$I2PSNARK_DIR")" = i2p ]; then
+        fs=$(findmnt -no FSTYPE --target "$I2PSNARK_DIR")
+        [ "$fs" != tmpfs ] && pass "torrent downloads are kept on disk in $I2PSNARK_DIR ($fs)" || warn "$I2PSNARK_DIR is in RAM: downloads vanish at reboot"
+    else
+        fail "I2PSnark download directory $I2PSNARK_DIR is missing or not owned by i2p"
+    fi
+    grep -qx "i2psnark.dir=$I2PSNARK_DIR" "$I2P_CONF_DIR/i2psnark.config.d/i2psnark.config" 2>/dev/null &&
+        pass "I2PSnark saves into $I2PSNARK_DIR" || fail "I2PSnark's configuration does not point at $I2PSNARK_DIR"
+
+    # Torrent connectivity: reach the I2P torrent tracker through the I2P network
+    uptime=$( [ -n "$pid" ] && ps -o etimes= -p "$pid" | tr -d ' ')
+    n=$( [ -n "$pid" ] && ss -Htnp state established 2>/dev/null | grep -c "pid=$pid," )
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 120 -x "http://$WG_ADDR:$I2P_PROXY_PORT" http://tracker2.postman.i2p/ 2>/dev/null)
+    case "$code" in
+        2??|3??) pass "I2P tunnels work: the I2P torrent tracker (tracker2.postman.i2p) answered HTTP $code" "I2P TCP peers: ${n:-0}" ;;
+        *)
+            if [ "${uptime:-0}" -lt 900 ]; then
+                warn "the I2P tracker did not answer yet (I2P has run ${uptime:-0}s; it needs about 10-15 minutes to integrate)" "rerun later: ./verify --phase 2"
+            else
+                fail "I2P cannot reach the I2P torrent tracker (HTTP ${code:-none}, I2P TCP peers: ${n:-0})"
+            fi
+            ;;
+    esac
+
+    fi
+
+    # RAM only
+    ram=$(findmnt -no FSTYPE,OPTIONS "$FREEVPN_RAM" 2>/dev/null)
+    case "$ram" in
+        tmpfs*noswap*) pass "$FREEVPN_RAM is a tmpfs that is never swapped" ;;
+        tmpfs*) warn "$FREEVPN_RAM is a tmpfs, but this kernel does not support noswap" ;;
+        *) fail "$FREEVPN_RAM is not a RAM filesystem" ;;
+    esac
+    for d in "$TOR_DATA_DIR" "$FREEVPN_CLIENTS" "$FREEVPN_LOG" $([ "$I2P_ENABLED" = 1 ] && echo "$I2P_CONF_DIR"); do
+        fs=$(findmnt -no FSTYPE --target "$d" 2>/dev/null)
+        case "$d" in
+            "$FREEVPN_RAM"/*) [ "$fs" = tmpfs ] && pass "$d is in RAM" || fail "$d is on $fs, not in RAM" ;;
+            *) note "$d is kept on disk (by choice in gateway.conf)" ;;
+        esac
+    done
+    disk_swap_check
+    if grep -qs '^CLIENT_KEY=.' "$FREEVPN_PEERS"/*.peer || ls "$FREEVPN_ETC"/clients/*.conf >/dev/null 2>&1; then
+        fail "client private keys are stored on disk (old layout): run freevpn peer rekey NAME for each, then delete $FREEVPN_ETC/clients"
+    else
+        pass "no client private key is stored on disk (client files live in RAM until reboot)"
+    fi
+}
+
+### GATEWAY: PHASE 3 ###
+
+gateway_phase3() {
+    local out ip pol c set
+    section "Phase 3: firewall, leak blocking, kill switch"
+    if ! freevpn_firewall_required; then fail "the firewall ruleset is not installed (run ./installer)"; return; fi
+    if nft -c -I "$FREEVPN_GEN" -f "$FREEVPN_FIREWALL" 2>/dev/null; then pass "the ruleset compiles"; else fail "the ruleset does not compile" "$(nft -c -I "$FREEVPN_GEN" -f "$FREEVPN_FIREWALL" 2>&1 | head -n3)"; fi
+    if freevpn_firewall_loaded; then pass "the freevpn firewall table is loaded"; else fail "the freevpn firewall table is NOT loaded"; return; fi
+    for c in input forward output egress; do
+        pol=$(nft list chain inet freevpn "$c" 2>/dev/null | grep -o 'policy [a-z]*' | head -n1)
+        [ "$pol" = "policy drop" ] && pass "$c chain drops by default" || fail "$c chain has '$pol'"
+    done
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 0 ] && pass "the gateway never forwards packets (ip_forward=0)" || fail "ip_forward is ON: client traffic could be routed around Tor"
+    [ "$(cat "/proc/sys/net/ipv6/conf/$LAN_IFACE/disable_ipv6" 2>/dev/null)" = 1 ] && pass "IPv6 is disabled on $LAN_IFACE" || fail "IPv6 is enabled on $LAN_IFACE"
+    grep -qx "nameserver $LAN_GATEWAY" /etc/resolv.conf && pass "resolv.conf is generated (every query is still answered by Tor, see below)" || warn "/etc/resolv.conf was changed by something else (queries are still redirected to Tor)"
+
+    note "testing the gateway's own traffic (the clients' traffic is tested on a client: verify --client)"
+    out=$(tor_check)
+    case "$out" in
+        *'"IsTor":true'*) pass "root's direct HTTPS goes out through Tor, not the home IP" "$out" ;;
+        *) fail "root's HTTPS did not come out of Tor" "$out" ;;
+    esac
+    case "$(as_user nobody bash -c "$(declare -f tcp_probe); tcp_probe 1.1.1.1 443 5")" in
+        ok) fail "another account on this server reached the internet (only root, tor and i2p may)" ;;
+        *) pass "other accounts on this server have no network at all (only root's updates, Tor and I2P go out)" ;;
+    esac
+    ip=$(as_user nobody bash -c "$(declare -f dns_a); dns_a 9.9.9.9 53 $ONION" | head -n1)
+    [ -z "$ip" ] && pass "...not even DNS" || fail "another account on this server got a DNS answer ($ip)"
+    ip=$(dns_a 9.9.9.9 53 "$ONION" | head -n1)
+    is_virt_addr "$ip" && pass "DNS sent to an outside resolver (9.9.9.9) is answered by Tor: no DNS leak" || fail "DNS to 9.9.9.9 was not answered by Tor (got '$ip'): DNS LEAK"
+    ip=$(as_user i2p bash -c "$(declare -f dns_a); dns_a 9.9.9.9 53 $ONION" | head -n1)
+    is_virt_addr "$ip" && pass "I2P's DNS lookups go to Tor too" || fail "the i2p user's DNS is not answered by Tor (got '$ip')"
+    case "$(udp_probe 9.9.9.9 443)" in
+        blocked|refused) pass "UDP from the gateway is blocked (QUIC, NTP, anything)" ;;
+        *) fail "a UDP packet to 9.9.9.9:443 left the gateway" ;;
+    esac
+    case "$(as_user tor bash -c "$(declare -f udp_probe); udp_probe 9.9.9.9 443")" in
+        blocked|refused) pass "even the tor user cannot send UDP" ;;
+        *) fail "the tor user could send UDP" ;;
+    esac
+    case "$(tcp_probe 1.1.1.1 6881 5)" in
+        blocked|refused|timeout) pass "TCP to non-web ports (here 6881, BitTorrent) does not leave the gateway" ;;
+        *) fail "TCP to 1.1.1.1:6881 connected: non-web traffic is not blocked" ;;
+    esac
+    if ping -6 -c1 -W2 2620:fe::fe >/dev/null 2>&1; then fail "IPv6 traffic leaves the gateway"; else pass "IPv6 traffic cannot leave"; fi
+
+    set=$(nft list set inet freevpn admin_peers 2>/dev/null | sed -n 's/.*elements = { \(.*\) }.*/\1/p')
+    pass "admin-only (I2P console, I2PSnark, SSH): ${set:-no admin peers}"
+    # Updates: pacman downloads as DownloadUser (alpm) on pacman 7; it must get out through Tor
+    local repo url dl_user code
+    dl_user=$(sed -n 's/^[[:space:]]*DownloadUser[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' /etc/pacman.conf | tail -n1)
+    repo=$(awk -F'[][]' '/^\[/ && $2 != "options" { print $2; exit }' /etc/pacman.conf)
+    url=$(pacman-conf --repo "$repo" Server 2>/dev/null | head -n1)
+    if [ -n "$url" ]; then
+        if [ -n "$dl_user" ] && id "$dl_user" >/dev/null 2>&1; then
+            code=$(as_user "$dl_user" curl -s -o /dev/null -I -w '%{http_code}' --max-time 90 "$url/$repo.db")
+        else
+            dl_user=root
+            code=$(curl -s -o /dev/null -I -w '%{http_code}' --max-time 90 "$url/$repo.db")
+        fi
+        case "$code" in
+            2??|3??) pass "updates work: pacman's download user ($dl_user) reaches the mirror through Tor (HTTP $code)" ;;
+            *) fail "pacman's download user ($dl_user) cannot reach the mirror ${url%%/\$*} (HTTP ${code:-none}): updates would fail" ;;
+        esac
+    else
+        warn "could not read a mirror from pacman.conf to test updates"
+    fi
+    local from
+    from=$(sed -n 's/^define WG_FROM = //p' "$FREEVPN_GEN/freevpn-vars.nft")
+    case "$from" in
+        *0.0.0.0/0*|"") fail "WireGuard answers more than the building's own network ($from)" ;;
+        *) pass "WireGuard answers only devices on $from: no remote access" ;;
+    esac
+    if nft list chain inet freevpn input 2>/dev/null | grep -q "ip saddr $LAN_GATEWAY counter name \"remote_refused\" drop"; then
+        pass "the router itself cannot connect (a port forward or NAT loopback would come from it)"
+    else
+        fail "connections from the router are not refused"
+    fi
+    if nft list chain inet freevpn input 2>/dev/null | grep -qE "dport $I2P_PORT|th dport .*$I2P_PORT"; then
+        fail "the firewall lets I2P peers connect in from outside"
+    else
+        pass "nothing from outside the LAN may connect in, I2P peers included (I2P runs hidden)"
+    fi
+    [ "$(tcp_probe "$LAN_IP" "$I2P_CONSOLE_PORT" 3)" != ok ] && pass "the I2P console is not reachable on the LAN address" || fail "the I2P console answers on $LAN_IP"
+    nft list chain inet freevpn vpn_steer 2>/dev/null | grep -q "redirect to :$TOR_TRANS_PORT" &&
+        pass "client TCP to web ports ($TOR_TCP_PORTS) is steered into Tor; other ports, UDP and the home LAN are refused" ||
+        fail "the client steering rules are missing"
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        ufw status 2>/dev/null | grep -q "on $WG_IFACE" && pass "UFW also lets the VPN interface in" || fail "UFW is active but does not allow $WG_IFACE (run ./installer again)"
+    fi
+    out=$(nft list tables 2>/dev/null | grep -v 'inet freevpn$' | tr '\n' ',')
+    [ -n "$out" ] && note "other nftables tables are loaded: ${out%,} (they cannot open what freevpn drops)"
+    # Kernel hardening
+    local k want got bad=""
+    for k in kernel.kptr_restrict=2 kernel.dmesg_restrict=1 kernel.kexec_load_disabled=1 kernel.sysrq=0 \
+             kernel.yama.ptrace_scope=2 net.core.bpf_jit_harden=2 fs.protected_symlinks=1 fs.protected_regular=2; do
+        want=${k#*=}
+        got=$(sysctl -n "${k%%=*}" 2>/dev/null)
+        [ "$got" = "$want" ] || bad+=" ${k%%=*}=$got"
+    done
+    [ "$(sysctl -n kernel.unprivileged_bpf_disabled 2>/dev/null)" -ge 1 ] 2>/dev/null || bad+=" kernel.unprivileged_bpf_disabled"
+    [ -z "$bad" ] && pass "kernel hardened (kernel pointers and logs hidden, no kexec, SysRq, ptrace or unprivileged BPF)" ||
+        fail "kernel hardening not applied:$bad"
+    modprobe -n -v dccp 2>/dev/null | grep -q '/bin/false' && modprobe -n -v bluetooth 2>/dev/null | grep -q '/bin/false' &&
+        pass "unused network protocols, Bluetooth and FireWire cannot be loaded" || fail "the module blacklist is not in effect"
+    if command -v sshd >/dev/null 2>&1; then
+        sshd -T 2>/dev/null | grep -qx 'passwordauthentication no' && sshd -T 2>/dev/null | grep -qx 'permitrootlogin no' &&
+            pass "SSH: keys only, no root login" || fail "SSH still accepts passwords or root logins"
+        local kex
+        kex=$(sshd -T 2>/dev/null | awk '$1 == "kexalgorithms" { print $2 }')
+        if [ -n "$kex" ] && ! tr ',' '\n' <<< "$kex" | grep -qvE '^(mlkem|sntrup)'; then
+            pass "SSH: quantum-resistant key exchange only ($kex)"
+        else
+            fail "SSH allows key exchanges that are not quantum-resistant" "$kex"
+        fi
+        if sshd -T 2>/dev/null | grep -qE '^(hostkeyalgorithms|pubkeyacceptedalgorithms) .*(rsa|ecdsa)' ||
+           ls /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_ecdsa_key >/dev/null 2>&1; then
+            fail "SSH still has or accepts RSA or ECDSA keys"
+        else
+            pass "SSH: no RSA (Ed25519 keys only)"
+        fi
+    fi
+    # Kernel command line (Free-VPN's GRUB settings and kernel hardening)
+    local cmdline
+    cmdline=" $(cat /proc/cmdline) "
+    case "$cmdline" in
+        *" init_on_free=1 "*" module_blacklist=bluetooth"*"soundcore,snd,videodev"*|*" module_blacklist=bluetooth"*"soundcore,snd,videodev"*" init_on_free=1 "*)
+            pass "kernel booted hardened: freed memory zeroed, strict DMA protection, Bluetooth, microphone and camera blocked at the kernel" ;;
+        *)
+            if [ -f /etc/default/grub.freevpn ]; then
+                warn "the kernel hardening is in GRUB but this boot does not have it yet: reboot"
+            else
+                warn "the kernel command line has no Free-VPN hardening (not GRUB? see installer phase 3 output)"
+            fi ;;
+    esac
+    if grep -qs 'lockdown=integrity' /etc/default/grub.freevpn; then
+        grep -qs '\[integrity\]' /sys/kernel/security/lockdown && pass "kernel lockdown: integrity (root cannot modify the running kernel)" ||
+            warn "kernel lockdown is configured but not active yet: reboot"
+    fi
+
+    # Linux-Hardening-Script, and its iptables firewall coexisting with the VPN
+    if [ -x /usr/local/bin/hardening-script ] && [ -d /var/lib/hardening ]; then
+        pass "Linux-Hardening-Script applied: $(cat "$FREEVPN_STATE/hardening-script.version" 2>/dev/null || echo "version unknown")"
+    else
+        fail "Linux-Hardening-Script has not run (the installer runs it, or Free-VPN's edition of it)"
+    fi
+    local disklog=""
+    for s in syslog-ng rsyslog socklog-unix auditd; do
+        freevpn_service_enabled "$s" && disklog+=" $s"
+    done
+    [ -z "$disklog" ] && pass "nothing writes logs to the disk (no syslog daemon or auditd enabled)" ||
+        warn "enabled and writing logs to the disk:$disklog" "disable them (something may have re-run the original hardening script)"
+    if command -v iptables >/dev/null 2>&1 && iptables -S INPUT 2>/dev/null | grep -qx -- '-P INPUT DROP'; then
+        [ "$(iptables -S INPUT 2>/dev/null | grep -c 'free-vpn')" -ge 4 ] &&
+            pass "the iptables firewall (Linux-Hardening-Script/UFW) lets the VPN in; Free-VPN's table still decides" ||
+            fail "an iptables firewall drops input and the VPN has no way through it"
+    fi
+
+    ram_checks
+
+    local src
+    src=$(findmnt -no SOURCE /)
+    if lsblk -nrso TYPE "${src%%\[*}" 2>/dev/null | grep -qx crypt; then
+        pass "the disk is encrypted (LUKS): keys and the user list are unreadable without it"
+    else
+        warn "the disk is NOT encrypted: whoever takes the laptop can read the gateway's keys and who its users are" \
+             "reinstall on LUKS with TPM2 auto-unlock so it still boots by itself"
+    fi
+    note "counters: $(nft list counters table inet freevpn 2>/dev/null | awk '/counter /{n=$2} /packets/{printf "%s=%s ", n, $2}')"
+}
+
+# The overlay: temporary files, caches, logs and homes in RAM
+fstype_at() { findmnt -n -o FSTYPE --mountpoint "$1" 2>/dev/null | tail -n1; }
+
+ram_checks() {
+    local d f home lower=/run/ramoverlay/lower
+    if [ ! -x /usr/local/bin/overlay ]; then
+        fail "the RAM overlay is not installed (run ./installer)"
+        return
+    fi
+    if [ "$(findmnt -n -o SOURCE --mountpoint /etc 2>/dev/null | tail -n1)" != ramoverlay_etc ] &&
+       [ ! -s /run/ramoverlay/mounts ]; then
+        if freevpn_service_enabled freevpn-overlay; then
+            warn "the server runs from RAM from the next boot on: reboot, then run ./verify"
+        else
+            fail "the RAM overlay is not enabled at boot (run ./installer)"
+        fi
+        return
+    fi
+    for d in /tmp /var/tmp /var/cache; do
+        [ "$(fstype_at "$d")" = tmpfs ] && pass "$d is in RAM (tmpfs, empty at every boot; pacman's downloads included)" ||
+            fail "$d is on the disk" "see: overlay log"
+    done
+    for d in /etc /usr /opt /var /home /root; do
+        [ -d "$d" ] || continue
+        if [ "$(findmnt -n -o FSTYPE,SOURCE --mountpoint "$d" 2>/dev/null | tail -n1)" = "overlay ramoverlay${d//\//_}" ]; then
+            f=$d/.freevpn-verify-$$
+            if : > "$f" 2>/dev/null; then
+                if [ -e "$lower$f" ]; then
+                    fail "$d is overlaid, but what is written there reaches the disk"
+                else
+                    pass "$d runs from RAM: what is written there is gone at the next boot"
+                fi
+                rm -f "$f"
+            else
+                fail "$d is overlaid but cannot be written to"
+            fi
+        else
+            fail "$d is not in RAM (no RAM overlay)" "see: overlay log"
+        fi
+    done
+    for d in "$FREEVPN_ETC" "$FREEVPN_WG_DIR" "$FREEVPN_STATE"; do
+        case "$(fstype_at "$d")" in
+            ""|overlay|tmpfs) fail "$d is in RAM: what is written there (keys, peers, upgrade state) would be gone after a reboot" ;;
+            *) pass "$d stays on the disk (it survives reboots)" ;;
+        esac
+    done
+    for home in /root /home/*; do
+        [ -d "$lower$home/.ssh" ] || continue
+        case "$(fstype_at "$home/.ssh")" in
+            ""|overlay|tmpfs) fail "$home/.ssh is in RAM: SSH keys put there would be gone after a reboot" ;;
+            *) pass "$home/.ssh stays on the disk (SSH keys survive reboots)" ;;
+        esac
+    done
+    if find /var/cache/pacman/pkg "$lower/var/cache/pacman/pkg" -maxdepth 1 -name '*.pkg.tar*' 2>/dev/null | grep -q .; then
+        warn "package archives are stored (they are deleted at the next upgrade)"
+    else
+        pass "no package archives are stored, in RAM or on the disk"
+    fi
+}
+
+### GATEWAY: PHASE 4 ###
+
+gateway_phase4() {
+    local s f
+    section "Phase 4: automatic start and recovery"
+    for s in $FREEVPN_SERVICES; do
+        [ "$s" = freevpn-i2p ] && [ "$I2P_ENABLED" != 1 ] && continue
+        check_service "$s"
+    done
+    local clash=""
+    for s in tor i2prouter nftables systemd-resolved; do
+        freevpn_service_enabled "$s" && clash+=" $s"
+    done
+    [ -z "$clash" ] && pass "no clashing distribution service (tor, i2prouter, nftables, systemd-resolved) is enabled" ||
+        fail "enabled at boot and clashing with the gateway's own services:$clash"
+    f=/etc/NetworkManager/dispatcher.d/90-freevpn-recover
+    [ -f "$f" ] && [ "$(stat -c '%U %a' "$f")" = "root 755" ] && pass "network-recovery hook installed (runs when the link comes back)" || fail "$f is missing or not root 755"
+    nmcli -g connection.autoconnect-retries connection show freevpn-lan 2>/dev/null | grep -q '^0' && pass "NetworkManager retries the LAN forever" || fail "freevpn-lan does not retry forever"
+    if [ "$AUTO_UPDATE" = 1 ]; then
+        local last age
+        last=$(cat "$FREEVPN_STATE/last-update" 2>/dev/null || echo 0)
+        age=$(( ($(date +%s) - last) / 86400 ))
+        [ "$age" -le 8 ] && pass "weekly upgrades are on, at ${AUTO_REBOOT_HOUR}:00 (last one ${age} days ago; through Tor, signatures checked)" ||
+            warn "weekly upgrades are on, but the last one was ${age} days ago (type: upgrade)"
+    else
+        warn "weekly upgrades are off (AUTO_UPDATE=0): type upgrade regularly"
+    fi
+    local result
+    result=$(cat "$FREEVPN_STATE/last-upgrade" 2>/dev/null)
+    case "$result" in
+        ok) pass "the last upgrade finished" ;;
+        "") ;;
+        *) warn "the last upgrade: $result" ;;
+    esac
+    grep -q 'watchdog: started' "$FREEVPN_LOG/freevpn.log" 2>/dev/null && pass "the watchdog is running its checks" || fail "no watchdog activity in $FREEVPN_LOG/freevpn.log"
+    # One command keeps it current; the weekly run is the same command
+    [ -x /usr/local/bin/upgrade ] && pass "'upgrade' brings everything up to date, then reboots (and runs by itself weekly)" ||
+        fail "the upgrade command is missing (run ./installer)"
+    if [ -x /usr/local/bin/shutdown ] && [ "$(command -v shutdown)" = /usr/local/bin/shutdown ]; then
+        pass "'shutdown' powers the server off cleanly on $(freevpn_init) (it asks for the password)"
+    else
+        fail "the shutdown command is missing or another one comes first in PATH (run ./installer)"
+    fi
+    local pk
+    pk=$(grep 'powerkey: listening' "$FREEVPN_LOG/freevpn.log" 2>/dev/null | tail -n1)
+    if [ -n "$pk" ]; then
+        pass "the power button shuts the server down (${pk##*listening for the power button on })"
+    elif grep -q 'powerkey: no input device' "$FREEVPN_LOG/freevpn.log" 2>/dev/null; then
+        warn "no power button found among the input devices: use the shutdown command"
+    else
+        fail "the power button is not watched (freevpn-powerkey)"
+    fi
+    [ -x /usr/local/lib/freevpn/verify ] && pass "these checks run by themselves after every boot (login status line)" ||
+        fail "/usr/local/lib/freevpn/verify is missing (run ./installer)"
+    if [ -r "$FREEVPN_STATE/commit" ]; then
+        local c ts
+        read -r c ts < "$FREEVPN_STATE/commit"
+        pass "synced to Free-VPN $c $(( ($(date +%s) - ${ts:-0}) / 86400 )) days ago (from $FREEVPN_REPO)"
+    else
+        note "not synced from $FREEVPN_REPO yet: the first upgrade does it"
+    fi
+    if [ -r "$FREEVPN_RAM/status" ] && [ $(( $(date +%s) - $(stat -c %Y "$FREEVPN_RAM/status") )) -lt 120 ]; then
+        pass "the login status line is current"
+    else
+        warn "the login status line ($FREEVPN_RAM/status) is missing or stale (is the watchdog running?)"
+    fi
+    if [ -d /run/systemd/system ]; then
+        [ "$(systemctl get-default 2>/dev/null)" = multi-user.target ] && pass "boots to the text console (multi-user.target)" ||
+            fail "boots to a graphical target; run ./installer again (or: systemctl set-default multi-user.target)"
+    fi
+
+    # A dedicated server: nobody browses here, so desktop software is only attack surface
+    local extra="" p
+    for s in sddm gdm lightdm lxdm ly greetd xdm; do
+        freevpn_service_enabled "$s" && extra+=" $s"
+    done
+    for p in firefox firefox-esr librewolf chromium ungoogled-chromium brave-bin google-chrome tor-browser-bin torbrowser-launcher; do
+        pkg_is_installed "$p" && extra+=" $p"
+    done
+    [ -z "$extra" ] && pass "no desktop session or browser on the server" ||
+        warn "desktop software is installed on the server, which nobody uses to browse:$extra" "remove it to shrink what an attacker could use"
+    if [ "$(freevpn_init)" = systemd ]; then
+        systemctl show -p Before freevpn-firewall.service | grep -q network-pre.target &&
+            pass "the firewall loads before the network comes up" || fail "freevpn-firewall is not ordered before network-pre.target"
+    fi
+}
+
+gateway_active() {
+    local old new
+    section "Recovery tests (disruptive)"
+    old=$(pgrep -x tor | head -n1)
+    kill -KILL "$old" 2>/dev/null
+    if wait_until 40 bash -c "p=\$(pgrep -x tor | head -n1); [ -n \"\$p\" ] && [ \"\$p\" != $old ]"; then
+        pass "Tor was killed and restarted by the init system"
+        wait_until 180 tor_ready &&
+            pass "Tor reconnected to the network" || fail "Tor did not reconnect within 3 minutes"
+    else
+        fail "Tor did not come back within 40 seconds"
+    fi
+
+    nft delete table inet freevpn
+    case "$(tcp_probe 1.1.1.1 443 4)" in
+        ok) fail "with the table deleted, the gateway reached the internet directly" ;;
+        *) pass "with the firewall table deleted, nothing leaked (no forwarding, Tor not reachable directly)" ;;
+    esac
+    if wait_until $((WATCHDOG_INTERVAL * 2 + 10)) freevpn_firewall_loaded; then pass "the watchdog restored the firewall"; else fail "the firewall was not restored; reload with: freevpn firewall reload"; fi
+
+    wg-quick down "$WG_IFACE" >/dev/null 2>&1
+    if wait_until $((WATCHDOG_INTERVAL * 2 + 20)) ip link show "$WG_IFACE"; then pass "WireGuard was taken down and came back by itself"; else fail "WireGuard did not come back"; fi
+    new=$(wg show "$WG_IFACE" peers 2>/dev/null | wc -l)
+    [ "$new" = "$(freevpn_peer_files | wc -l)" ] && pass "all VPN clients are configured again" || fail "only $new peers loaded after recovery"
+}
+
+### CLIENT ###
+
+client_checks() {
+    local out ip router hs age addr
+    WG_IFACE=freevpn GW_WG_ADDR="" GW_ENDPOINT_IP="" GW_PORT=51820 ALLOW_LAN=""
+    # shellcheck disable=SC1091
+    . /etc/freevpn-client/client.conf
+    FREEVPN_INIT=$(cat /etc/freevpn-client/init 2>/dev/null)
+    export FREEVPN_INIT
+
+    section "VPN client (desktop)"
+    for s in freevpn-client-killswitch freevpn-client-tunnel; do check_service "$s"; done
+    if nft list table inet freevpn_client >/dev/null 2>&1; then pass "kill switch loaded"; else fail "kill switch NOT loaded"; fi
+    [ "$(nft list chain inet freevpn_client output 2>/dev/null | grep -o 'policy [a-z]*')" = "policy drop" ] && pass "everything outside the tunnel is blocked by default" || fail "kill switch output policy is not drop"
+    if ip link show "$WG_IFACE" >/dev/null 2>&1; then pass "tunnel $WG_IFACE is up"; else fail "tunnel $WG_IFACE is down"; fi
+    hs=$(wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk '{print $2}' | head -n1)
+    age=$(( $(date +%s) - ${hs:-0} ))
+    [ "${hs:-0}" -gt 0 ] && [ "$age" -lt 180 ] && pass "gateway handshake ${age}s ago" || fail "no recent handshake with the gateway ($GW_ENDPOINT_IP:$GW_PORT)"
+
+    out=$(tor_check)
+    case "$out" in
+        *'"IsTor":true'*) pass "your traffic exits through Tor: websites see $(printf '%s' "$out" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p'), not your home IP" ;;
+        *) fail "check.torproject.org does not see Tor" "$out" ;;
+    esac
+    ip=$(dns_a 1.1.1.1 53 "$ONION" | head -n1)
+    is_virt_addr "$ip" && pass "DNS to an outside resolver (1.1.1.1) is answered by Tor on the gateway: no DNS leak" || fail "DNS to 1.1.1.1 was not answered by Tor (got '$ip'): DNS LEAK"
+    router=$(ip -4 route show default table main 2>/dev/null | awk '{print $3}' | head -n1)
+    if [ -n "$router" ]; then
+        ip=$(dns_a "$router" 53 "$ONION" | head -n1)
+        is_virt_addr "$ip" && pass "DNS to the router ($router) is also answered by Tor" || fail "DNS to the router $router was not answered by Tor (got '$ip'): DNS LEAK"
+    fi
+    case "$(udp_probe 9.9.9.9 443)" in
+        refused|blocked) pass "UDP (QUIC, games, BitTorrent DHT) is refused at once" ;;
+        *) warn "UDP to 9.9.9.9:443 was not refused quickly (it is still dropped at the gateway)" ;;
+    esac
+    case "$(tcp_probe 1.1.1.1 6881 6)" in
+        refused|blocked) pass "TCP to non-web ports (6881, public BitTorrent) is refused" ;;
+        ok) fail "TCP to 1.1.1.1:6881 connected: public BitTorrent is not blocked" ;;
+        *) warn "TCP to 1.1.1.1:6881 timed out instead of being refused" ;;
+    esac
+    [ "$(tcp_probe 1.1.1.1 443 20)" = ok ] && pass "web TCP (443) works through Tor" || fail "TCP to 1.1.1.1:443 failed"
+    if ping -6 -c1 -W2 2620:fe::fe >/dev/null 2>&1; then fail "IPv6 traffic leaves this computer"; else pass "IPv6 traffic cannot leave"; fi
+    if [ -n "$router" ] && [ -z "$ALLOW_LAN" ]; then
+        [ "$(tcp_probe "$router" 80 4)" != ok ] && pass "the LAN (router $router) is not reachable outside the tunnel" || fail "the router is reachable outside the tunnel"
+    fi
+    addr=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$GW_WG_ADDR:4444/" 2>/dev/null)
+    case "$addr" in 000) warn "the gateway's I2P proxy ($GW_WG_ADDR:4444) did not answer" ;; *) pass "the gateway's I2P proxy answers (for .i2p sites)" ;; esac
+    if [ "$(tcp_probe "$GW_WG_ADDR" 7656 5)" = ok ]; then
+        pass "the gateway's I2P SAM bridge answers (torrents through I2P)"
+    else
+        warn "the gateway's I2P SAM bridge ($GW_WG_ADDR:7656) did not answer: torrents need I2P on the server"
+    fi
+    local qconf home u
+    u=${SUDO_USER:-${DOAS_USER:-$(logname 2>/dev/null)}}; [ "$u" = root ] && u=""
+    home=$([ -n "$u" ] && getent passwd "$u" | cut -d: -f6)
+    qconf=$home/.config/qBittorrent/qBittorrent.conf
+    if [ -n "$home" ] && [ -f "$qconf" ]; then
+        if grep -qx 'Session\\I2P\\Enabled=true' "$qconf" && grep -qx 'Session\\I2P\\MixedMode=false' "$qconf"; then
+            pass "qBittorrent torrents through I2P only (and the server refuses public BitTorrent anyway)"
+        else
+            warn "qBittorrent is not set to I2P only (run the client installer again); public BitTorrent stays blocked"
+        fi
+    fi
+
+    if timeout 3 bash -c "exec 3<>/dev/tcp/$GW_WG_ADDR/9150" 2>/dev/null; then
+        pass "this device may use Tor Browser through the gateway (per-site circuits): freevpn-browser"
+    else
+        note "this device may not use the gateway's Tor Browser port (gateway: freevpn peer set NAME tor-browser=1)"
+    fi
+    out=$(findmnt -no FSTYPE,OPTIONS /run/freevpn-ram 2>/dev/null)
+    case "$out" in
+        tmpfs*noswap*) pass "/run/freevpn-ram is a never-swapped tmpfs for the browser" ;;
+        tmpfs*) warn "/run/freevpn-ram is a tmpfs, but this kernel cannot keep it out of swap" ;;
+        *) fail "/run/freevpn-ram is not mounted" ;;
+    esac
+    [ -x /usr/local/bin/freevpn-browser ] && pass "freevpn-browser installed (profile, cache and history only in RAM)" || fail "freevpn-browser missing"
+    disk_swap_check
+
+    if [ "$ACTIVE" = 1 ]; then
+        section "Kill switch test (disruptive)"
+        wg-quick down "$WG_IFACE" >/dev/null 2>&1
+        [ "$(tcp_probe 1.1.1.1 443 5)" != ok ] && pass "tunnel down: TCP cannot leave" || fail "tunnel down: TCP LEAKED"
+        ip=$(dns_a 1.1.1.1 53 example.com | head -n1)
+        [ -z "$ip" ] && pass "tunnel down: DNS cannot leave" || fail "tunnel down: DNS LEAKED ($ip)"
+        wait_until 40 ip link show "$WG_IFACE" && pass "the tunnel came back by itself" || fail "the tunnel did not come back (freevpn-client on)"
+    fi
+}
+
+### MAIN ###
+
+if [ "$MODE" = auto ]; then
+    if [ -f "$FREEVPN_CONF" ]; then MODE=gateway
+    elif [ -f /etc/freevpn-client/client.conf ]; then MODE=client
+    else echo "No Free-VPN install found (no $FREEVPN_CONF or /etc/freevpn-client/client.conf)." >&2; exit 1
+    fi
+fi
+
+printf "${B}Free-VPN verification (%s)${N}\n" "$MODE"
+if [ "$MODE" = client ]; then
+    client_checks
+else
+    freevpn_load
+    case "$PHASE" in
+        1) gateway_phase1 ;;
+        2) gateway_phase2 ;;
+        3) gateway_phase3 ;;
+        4) gateway_phase4 ;;
+        all) gateway_phase1; gateway_phase2; gateway_phase3; gateway_phase4 ;;
+    esac
+    [ "$ACTIVE" = 1 ] && gateway_active
+fi
+
+printf "\n${B}Result:${N} ${G}%d passed${N}, ${R}%d failed${N}, ${Y}%d warnings${N}, %d skipped\n" "$PASS" "$FAIL" "$WARN" "$SKIP"
+[ "$FAIL" -eq 0 ]

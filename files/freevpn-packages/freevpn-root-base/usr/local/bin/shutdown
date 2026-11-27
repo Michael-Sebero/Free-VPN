@@ -1,0 +1,23 @@
+#!/bin/bash
+# Free-VPN: shutdown powers the server off now, quickly and cleanly, whatever the init system
+# (systemd, OpenRC, runit, dinit or s6). It asks for your password first.
+#
+#   shutdown
+#
+# With options (shutdown -r now, as other programs may call it) the system's own shutdown runs.
+
+if [ $# -gt 0 ]; then
+    for real in /usr/bin/shutdown /usr/sbin/shutdown /sbin/shutdown; do
+        [ -x "$real" ] && [ "$(readlink -f "$real")" != "$(readlink -f "$0")" ] && exec "$real" "$@"
+    done
+    echo "shutdown: no system shutdown command for these options; type just: shutdown" >&2
+    exit 1
+fi
+
+FREEVPN_LIB=${FREEVPN_LIB:-/usr/local/lib/freevpn}
+# shellcheck source=../lib/freevpn/common
+. "$FREEVPN_LIB/common"
+# Started as a normal user: asks for the password and runs again as root
+freevpn_as_root
+echo "Shutting down..."
+freevpn_poweroff

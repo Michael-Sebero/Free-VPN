@@ -1,0 +1,395 @@
+#!/bin/bash
+# Free-VPN service bodies, shared by every init system.
+#
+#   svc firewall start|stop|check|hold     oneshot: RAM state, sysctl, radios, nftables
+#   svc wireguard start|stop|reload|check|hold
+#   svc tor run                            long-running, stays in the foreground
+#   svc i2p run                            long-running, stays in the foreground
+#   svc watchdog run                       long-running, stays in the foreground
+#   svc powerkey run                       long-running: the power button shuts down
+#
+# systemd units, OpenRC scripts, runit/s6 run files and dinit services only call this
+# file, so the behaviour is identical whichever init starts it. "hold" keeps a oneshot
+# alive for runit, which has no oneshot services.
+
+FREEVPN_LIB=${FREEVPN_LIB:-/usr/local/lib/freevpn}
+# shellcheck source=common
+. "$FREEVPN_LIB/common"
+freevpn_load
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+component=${1:-}
+action=${2:-}
+
+hold() {
+    exec sleep infinity
+}
+
+### FIREWALL ###
+
+# Walks up from the network device to its bus device and keeps runtime power
+# management from suspending it (USB Ethernet adapters drop the link otherwise).
+lan_power_on() {
+    local d
+    d=$(readlink -f "/sys/class/net/$LAN_IFACE/device" 2>/dev/null) || return 0
+    while [ -n "$d" ] && [ "$d" != /sys ] && [ "$d" != / ]; do
+        [ -w "$d/power/control" ] && echo on > "$d/power/control" 2>/dev/null
+        d=${d%/*}
+    done
+}
+
+# Compressed swap in RAM, so memory pressure never needs swap on disk (skipped when a zram
+# swap already exists)
+zram_swap() {
+    local id dev
+    [ "$ZRAM_SWAP" = 1 ] || return 0
+    grep -q '^/dev/zram' /proc/swaps 2>/dev/null && return 0
+    modprobe zram 2>/dev/null || return 0
+    [ -r /sys/class/zram-control/hot_add ] || return 0
+    id=$(cat /sys/class/zram-control/hot_add) || return 0
+    dev=/sys/block/zram$id
+    grep -q zstd "$dev/comp_algorithm" 2>/dev/null && echo zstd > "$dev/comp_algorithm"
+    echo $(( $(awk '/MemTotal/ { print $2 }' /proc/meminfo) * 1024 / 4 )) > "$dev/disksize" || return 0
+    mkswap "/dev/zram$id" >/dev/null 2>&1 && swapon -p 100 "/dev/zram$id" &&
+        freevpn_log firewall "zram swap on /dev/zram$id (25% of RAM)"
+}
+
+firewall_start() {
+    freevpn_mount_ram || { freevpn_log firewall "could not mount the RAM state directory $FREEVPN_RAM"; return 1; }
+    install -d -m 0700 "$FREEVPN_CLIENTS"
+    zram_swap
+    freevpn_apply_sysctl
+    if [ "$RADIOS_OFF" = 1 ] && command -v rfkill >/dev/null 2>&1; then
+        rfkill block wlan 2>/dev/null
+        rfkill block bluetooth 2>/dev/null
+        rfkill block wwan 2>/dev/null
+    fi
+    [ -n "$LAN_IFACE" ] && lan_power_on
+    if ! freevpn_firewall_required; then
+        freevpn_log firewall "ruleset not installed yet (phase 3); RAM state is ready"
+        return 0
+    fi
+    if ! freevpn_firewall_load; then
+        freevpn_log firewall "nft failed to load $FREEVPN_FIREWALL; Tor, I2P and WireGuard will not start"
+        return 1
+    fi
+    freevpn_log firewall "ruleset loaded"
+    freevpn_iptables_compat
+}
+
+### WIREGUARD ###
+
+wireguard_start() {
+    freevpn_firewall_gate wireguard || return 1
+    if [ ! -f "$FREEVPN_WG_DIR/$WG_IFACE.conf" ]; then
+        freevpn_log wireguard "$FREEVPN_WG_DIR/$WG_IFACE.conf is missing; run: freevpn apply"
+        return 1
+    fi
+    if ip link show "$WG_IFACE" >/dev/null 2>&1; then
+        wireguard_reload
+        return
+    fi
+    wg-quick up "$WG_IFACE" || return 1
+    freevpn_log wireguard "$WG_IFACE up on UDP $WG_PORT"
+}
+
+wireguard_reload() {
+    wg syncconf "$WG_IFACE" <(wg-quick strip "$WG_IFACE")
+}
+
+wireguard_stop() {
+    ip link show "$WG_IFACE" >/dev/null 2>&1 || return 0
+    wg-quick down "$WG_IFACE"
+}
+
+### TOR ###
+
+tor_run() {
+    if ! freevpn_firewall_gate tor; then
+        sleep 5
+        exit 1
+    fi
+    freevpn_mount_ram || exit 1
+    if [ -n "$(freevpn_bridge_lines)" ] && [ -n "$(freevpn_bridge_transports)" ] && [ ! -x "$FREEVPN_PT_DIR/lyrebird" ]; then
+        freevpn_log tor "bridges are configured but $FREEVPN_PT_DIR/lyrebird is missing (run: upgrade); not connecting without them"
+        sleep 30
+        exit 1
+    fi
+    install -d -o tor -g tor -m 0700 "$TOR_DATA_DIR"
+    install -d -o tor -g tor -m 0750 "$FREEVPN_LOG/tor"
+    # TransPort and DNSPort listen on the WireGuard address
+    freevpn_wait_addr "$WG_IFACE" "$WG_ADDR" 60 ||
+        freevpn_log tor "WireGuard address $WG_ADDR is not up yet; Tor will fail to bind and be restarted"
+    ulimit -c 0
+    ulimit -n 65536 2>/dev/null
+    # DisableAllSwap locks Tor's memory; the locked pages count against this limit after Tor drops to the tor user
+    ulimit -l unlimited 2>/dev/null
+    exec tor --defaults-torrc /etc/freevpn/tor/torrc-defaults -f /etc/freevpn/tor/torrc
+}
+
+### I2P ###
+
+# prop_set FILE key=value...: replaces keys that exist, appends the rest, keeps everything else.
+prop_set() {
+    local file=$1
+    shift
+    touch "$file"
+    awk -v pairs="$(printf '%s\n' "$@")" '
+        BEGIN {
+            n = split(pairs, list, "\n")
+            for (i = 1; i <= n; i++) {
+                if (list[i] == "") continue
+                k = substr(list[i], 1, index(list[i], "=") - 1)
+                want[k] = list[i]
+                order[++m] = k
+            }
+        }
+        {
+            k = substr($0, 1, index($0, "=") - 1)
+            if (index($0, "=") && (k in want)) {
+                if (!(k in done)) print want[k]
+                done[k] = 1
+                next
+            }
+            print
+        }
+        END { for (i = 1; i <= m; i++) if (!(order[i] in done)) print want[order[i]] }
+    ' "$file" > "$file.new" && mv -f "$file.new" "$file"
+}
+
+# I2P is started with its configuration directory prepared here, so these settings are
+# applied on every start. With I2P_STATE_IN_RAM=1 the directory is a fresh tmpfs
+# directory each time (new router identity, nothing on disk); otherwise keys, netDb and
+# peer profiles persist in /var/lib/freevpn/i2p and only the settings are rewritten.
+i2p_prepare() {
+    local c=$I2P_CONF_DIR auth_user="" auth_hash="" n
+
+    if [ "$I2P_STATE_IN_RAM" = 1 ]; then
+        rm -rf "$c"
+    fi
+    install -d -m 0700 "$c" "$c/tmp" "$c/logs" "$c/i2psnark.config.d"
+
+    # The split directories are regenerated from the monolithic files written below
+    rm -rf "$c/clients.config.d" "$c/i2ptunnel.config.d"
+
+    [ -f "$c/hosts.txt" ] || cp -f "$I2P_HOME/hosts.txt" "$c/hosts.txt"
+    if [ -d "$I2P_HOME/netDb" ] && [ ! -d "$c/netDb" ]; then
+        cp -r "$I2P_HOME/netDb" "$c/netDb"
+    fi
+
+    if [ -r "$FREEVPN_ETC/i2p/console.auth" ]; then
+        read -r auth_user auth_hash < "$FREEVPN_ETC/i2p/console.auth"
+    fi
+
+    prop_set "$c/router.config" \
+        "i2np.udp.port=$I2P_PORT" \
+        "i2np.ntcp.port=$I2P_PORT" \
+        "i2np.ntcp.autoport=false" \
+        "i2np.upnp.enable=false" \
+        "router.hiddenMode=true" \
+        "i2np.bandwidth.inboundKBytesPerSecond=$I2P_BW_IN" \
+        "i2np.bandwidth.inboundBurstKBytesPerSecond=$I2P_BW_IN" \
+        "i2np.bandwidth.outboundKBytesPerSecond=$I2P_BW_OUT" \
+        "i2np.bandwidth.outboundBurstKBytesPerSecond=$I2P_BW_OUT" \
+        "router.sharePercentage=$I2P_SHARE_PCT" \
+        "router.updateDisabled=true" \
+        "i2cp.disableInterface=true" \
+        "routerconsole.welcomeWizardComplete=true" \
+        "routerconsole.lang=en"
+    if [ -n "$auth_hash" ]; then
+        # Remove every other console account, then add the configured one
+        sed -i '/^routerconsole\.auth\.i2prouter\./d' "$c/router.config"
+        prop_set "$c/router.config" \
+            "routerconsole.auth.enable=true" \
+            "routerconsole.passwordManager.migrated=true" \
+            "routerconsole.auth.i2prouter.$auth_user.md5=$auth_hash"
+    else
+        freevpn_log i2p "no console password set (run: freevpn console-password); console is limited to admin peers only"
+    fi
+
+    # Console and I2PSnark: loopback and the WireGuard address only (admin peers, see the firewall).
+    # SAM bridge: the WireGuard address only, for the torrent clients of every VPN device. It
+    # carries their torrents inside I2P only; public BitTorrent stays refused by the firewall,
+    # so even a client left in "mixed mode" cannot torrent outside I2P.
+    cat > "$c/clients.config" <<EOF
+# Written by the Free-VPN at every I2P start
+clientApp.0.main=net.i2p.router.web.RouterConsoleRunner
+clientApp.0.name=I2P Router Console
+clientApp.0.args=$I2P_CONSOLE_PORT 127.0.0.1,$WG_ADDR ./webapps/
+clientApp.0.onBoot=true
+clientApp.0.startOnLoad=true
+clientApp.1.main=net.i2p.sam.SAMBridge
+clientApp.1.name=SAM application bridge
+clientApp.1.args=sam.keys $WG_ADDR $I2P_SAM_PORT i2cp.tcp.host=127.0.0.1 i2cp.tcp.port=7654
+clientApp.1.delay=-1
+clientApp.1.startOnLoad=true
+clientApp.2.main=net.i2p.i2ptunnel.TunnelControllerGroup
+clientApp.2.name=Application tunnels
+clientApp.2.args=i2ptunnel.config
+clientApp.2.delay=-1
+clientApp.2.startOnLoad=true
+EOF
+
+    cat > "$c/webapps.config" <<EOF
+webapps.i2psnark.startOnLoad=true
+webapps.i2ptunnel.startOnLoad=true
+webapps.susidns.startOnLoad=true
+webapps.imagegen.startOnLoad=true
+webapps.susimail.startOnLoad=false
+EOF
+
+    # Keep only the HTTP proxy (for .i2p sites), on the WireGuard address, without a
+    # clearnet outproxy: clearnet goes through Tor. Every other default tunnel is off.
+    n=$(sed -n 's/^tunnel\.\([0-9]*\)\.name=I2P HTTP Proxy$/\1/p' "$I2P_HOME/i2ptunnel.config" | head -n1)
+    awk -v n="$n" -v addr="$WG_ADDR" -v port="$I2P_PROXY_PORT" '
+        /^tunnel\.[0-9]+\./ {
+            split($0, a, ".")
+            k = substr($0, index($0, "=") + 1)
+            key = substr($0, 1, index($0, "=") - 1)
+            if (a[2] == n) {
+                if (key == "tunnel." n ".interface") { print key "=" addr; next }
+                if (key == "tunnel." n ".listenPort") { print key "=" port; next }
+                if (key == "tunnel." n ".proxyList") { print key "="; next }
+                if (key == "tunnel." n ".startOnLoad") { print key "=true"; next }
+            } else if (key == "tunnel." a[2] ".startOnLoad") {
+                print key "=false"; next
+            }
+        }
+        { print }
+    ' "$I2P_HOME/i2ptunnel.config" > "$c/i2ptunnel.config"
+
+    cat > "$c/logger.config" <<EOF
+logger.defaultLevel=ERROR
+logger.logFileSize=1m
+logger.logRotationLimit=2
+logger.displayOnScreen=false
+EOF
+
+    prop_set "$c/i2psnark.config.d/i2psnark.config" \
+        "i2psnark.dir=$I2PSNARK_DIR" \
+        "i2psnark.autoStart=true" \
+        "i2psnark.enableDHT=true" \
+        "i2psnark.upbw.max=$I2PSNARK_UP_KBPS" \
+        "i2psnark.filesPublic=false" \
+        "i2psnark.startupDelay=1"
+
+    chown -R i2p:i2p "$c"
+    chmod -R go-rwx "$c"
+    install -d -o i2p -g i2p -m 0750 "$I2PSNARK_DIR"
+}
+
+i2p_run() {
+    local java
+    if ! freevpn_firewall_gate i2p; then
+        sleep 5
+        exit 1
+    fi
+    if [ ! -f "$I2P_HOME/lib/router.jar" ]; then
+        freevpn_log i2p "I2P is not installed in $I2P_HOME (run ./installer)"
+        sleep 30
+        exit 1
+    fi
+    freevpn_mount_ram || exit 1
+    i2p_prepare || exit 1
+    freevpn_wait_addr "$WG_IFACE" "$WG_ADDR" 60 ||
+        freevpn_log i2p "WireGuard address $WG_ADDR is not up; the console will be on 127.0.0.1 only"
+    java=$(command -v java) || { freevpn_log i2p "java not found"; sleep 30; exit 1; }
+    ulimit -c 0
+    ulimit -n 16384 2>/dev/null
+    # No capabilities, no way to regain any, no new privileges
+    exec setpriv --reuid=i2p --regid=i2p --init-groups --no-new-privs \
+        --inh-caps=-all --ambient-caps=-all --bounding-set=-all -- \
+        env -i PATH=/usr/bin:/bin HOME="$I2P_CONF_DIR" LANG=C.UTF-8 TZ=UTC \
+        "$java" \
+        "-Xmx${I2P_MAX_MEMORY}m" \
+        -Djava.awt.headless=true \
+        -Djava.net.preferIPv4Stack=true \
+        "-Djava.library.path=$I2P_HOME:$I2P_HOME/lib" \
+        "-Djava.io.tmpdir=$I2P_CONF_DIR/tmp" \
+        "-Duser.home=$I2P_CONF_DIR" \
+        "-Di2p.dir.base=$I2P_HOME" \
+        "-Di2p.dir.config=$I2P_CONF_DIR" \
+        -DloggerFilenameOverride=logs/log-router-@.txt \
+        -Dorg.mortbay.http.Version.paranoid=true \
+        -Dorg.mortbay.xml.XmlParser.NotValidating=true \
+        -cp "$I2P_HOME/lib/*" \
+        net.i2p.router.RouterLaunch
+}
+
+### DISPATCH ###
+
+# The power button, on every init system: one press powers the server off quickly and
+# cleanly. Listens on every input device that has a power key (the ACPI button and keyboards
+# with one) and reads the kernel's input events: 24 bytes each on x86_64, read as twelve
+# 16-bit words: time (8), type, code, value (2). EV_KEY = 1, KEY_POWER = 116, pressed = 1.
+has_power_key() {
+    local words n w
+    read -r -a words < "$1/device/capabilities/key" 2>/dev/null || return 1
+    n=${#words[@]}
+    [ "$n" -ge 2 ] || return 1
+    w=${words[n - 2]}    # bits 64-127, the word with bit 116
+    (( (0x$w >> 52) & 1 ))
+}
+
+powerkey_devices() {
+    local e
+    for e in /sys/class/input/event*; do
+        [ -e "$e" ] && has_power_key "$e" && echo "/dev/input/${e##*/}"
+    done
+}
+
+powerkey_watch() {
+    local _t1 _t2 _t3 _t4 _t5 _t6 _t7 _t8 type code value _hi
+    stdbuf -o0 od -An -v -t u2 -w24 "$1" 2>/dev/null |
+        while read -r _t1 _t2 _t3 _t4 _t5 _t6 _t7 _t8 type code value _hi; do
+            if [ "$type" = 1 ] && [ "$code" = 116 ] && [ "$value" = 1 ]; then
+                freevpn_log powerkey "power button pressed ($1): shutting down"
+                freevpn_poweroff
+            fi
+        done
+}
+
+powerkey_run() {
+    local devs d
+    mapfile -t devs < <(powerkey_devices)
+    if [ "${#devs[@]}" -eq 0 ]; then
+        # No power key now; a keyboard plugged in later is picked up on the next start
+        freevpn_log powerkey "no input device with a power key; checking again in a minute"
+        sleep 60
+        exit 1
+    fi
+    freevpn_log powerkey "listening for the power button on ${devs[*]}"
+    for d in "${devs[@]}"; do
+        powerkey_watch "$d" &
+    done
+    # One reader ending (a device unplugged) restarts the service, which looks again
+    wait -n
+    exit 1
+}
+
+case "$component:$action" in
+    firewall:start) firewall_start ;;
+    firewall:stop)
+        # Stopping the service never opens the gateway. To unload the rules on purpose: freevpn firewall unload
+        freevpn_log firewall "service stopped; rules stay loaded (fail closed)"
+        ;;
+    # True when dependents may start: the rules are loaded, or not installed yet (before phase 3)
+    firewall:check) ! freevpn_firewall_required || freevpn_firewall_loaded ;;
+    firewall:hold) hold ;;
+    wireguard:start) wireguard_start ;;
+    wireguard:stop) wireguard_stop ;;
+    wireguard:reload) wireguard_reload ;;
+    wireguard:check) ip link show "$WG_IFACE" >/dev/null 2>&1 ;;
+    wireguard:hold) hold ;;
+    tor:run) tor_run ;;
+    i2p:prepare) i2p_prepare ;;
+    i2p:run) i2p_run ;;
+    watchdog:run) exec "$FREEVPN_LIB/watchdog" ;;
+    powerkey:run) powerkey_run ;;
+    *)
+        echo "usage: svc firewall|wireguard start|stop|check|hold, svc wireguard reload, svc tor|i2p|watchdog|powerkey run" >&2
+        exit 2
+        ;;
+esac

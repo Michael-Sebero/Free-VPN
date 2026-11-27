@@ -1,0 +1,73 @@
+#!/bin/bash
+# freevpn-client: the Free-VPN VPN on this computer.
+#
+#   freevpn-client status        tunnel, kill switch and whether traffic exits through Tor
+#   freevpn-client on            load the kill switch and bring the tunnel up
+#   freevpn-client off --yes     take the tunnel down AND remove the kill switch (direct internet)
+#   freevpn-client browser       start a browser that keeps everything in RAM (same as freevpn-browser)
+
+FREEVPN_LIB=/usr/local/lib/freevpn
+CLIENT_ETC=/etc/freevpn-client
+# shellcheck source=../lib/freevpn/common
+. "$FREEVPN_LIB/common"
+WG_IFACE=freevpn GW_WG_ADDR="" GW_ENDPOINT_IP="" GW_PORT=51820
+# shellcheck disable=SC1091
+[ -r "$CLIENT_ETC/client.conf" ] && . "$CLIENT_ETC/client.conf"
+FREEVPN_INIT=$(cat "$CLIENT_ETC/init" 2>/dev/null)
+FREEVPN_SERVICES="freevpn-client-killswitch freevpn-client-tunnel"
+export FREEVPN_INIT
+
+G='\e[32m' R='\e[31m' Y='\e[33m' B='\e[1m' N='\e[0m'
+die() { printf "${R}freevpn-client: %s${N}\n" "$*" >&2; exit 1; }
+# Started as a normal user: asks for the password and runs again as root
+need_root() { freevpn_as_root "$@"; }
+
+cmd_status() {
+    local hs age ip
+    printf "${B}Kill switch${N}  "
+    if nft list table inet freevpn_client >/dev/null 2>&1; then printf "${G}on${N}\n"; else printf "${R}OFF: traffic can leave outside the tunnel${N}\n"; fi
+    printf "${B}Tunnel${N}       "
+    if ip link show "$WG_IFACE" >/dev/null 2>&1; then
+        hs=$(wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk '{print $2}' | head -n1)
+        if [ -n "$hs" ] && [ "$hs" -gt 0 ]; then
+            age=$(( $(date +%s) - hs ))
+            [ "$age" -lt 180 ] && printf "${G}up${N}, last handshake %ss ago\n" "$age" || printf "${Y}up, but no handshake for %ss (gateway unreachable?)${N}\n" "$age"
+        else
+            printf "${Y}up, no handshake yet${N}\n"
+        fi
+    else
+        printf "${R}down${N}\n"
+    fi
+    printf "${B}Exit${N}         "
+    ip=$(curl -s --max-time 20 https://check.torproject.org/api/ip 2>/dev/null)
+    case "$ip" in
+        *'"IsTor":true'*) printf "${G}Tor${N} %s\n" "$(printf '%s' "$ip" | sed -n 's/.*"IP":"\([^"]*\)".*/\1/p')" ;;
+        *'"IsTor":false'*) printf "${R}NOT Tor${N} %s\n" "$ip" ;;
+        *) printf "${Y}no answer (tunnel down, or Tor still starting on the gateway)${N}\n" ;;
+    esac
+    printf "${B}Services${N}     "
+    for s in $FREEVPN_SERVICES; do
+        freevpn_service_running "$s" && printf "%s ${G}running${N}  " "$s" || printf "%s ${R}stopped${N}  " "$s"
+    done
+    echo
+}
+
+case "${1:-status}" in
+    status) need_root "$@"; cmd_status ;;
+    on)
+        need_root "$@"
+        /usr/local/lib/freevpn-client/svc killswitch start || die "kill switch failed to load"
+        freevpn_service start freevpn-client-killswitch >/dev/null 2>&1
+        freevpn_service start freevpn-client-tunnel
+        ;;
+    off)
+        need_root "$@"
+        [ "${2:-}" = --yes ] || die "this sends your traffic directly to the internet, outside Tor. Repeat with --yes"
+        freevpn_service stop freevpn-client-tunnel
+        nft delete table inet freevpn_client 2>/dev/null
+        printf "${Y}Tunnel down and kill switch removed: you are browsing directly. freevpn-client on undoes this.${N}\n"
+        ;;
+    browser) shift; exec /usr/local/bin/freevpn-browser "$@" ;;
+    -h|--help|help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command $1 (freevpn-client help)" ;;
+esac

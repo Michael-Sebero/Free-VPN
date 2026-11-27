@@ -1,0 +1,110 @@
+#!/bin/bash
+# Free-VPN installer: turns this Arch Linux or Artix computer (systemd, OpenRC, runit, dinit
+# or s6) into the building's VPN server. Its clients browse through Tor and torrent through
+# I2P; everything else is blocked. The server then runs from RAM and does nothing else.
+#
+#   ./installer
+#
+# Pick whether this computer is a DESKTOP or a LAPTOP; it asks the rest. To repair or change
+# the network settings, run it again. For the computers that connect through the server, use
+# ./client-installer on them. Once installed the server keeps itself up to date: type
+# "upgrade", or let it run weekly.
+
+set -o pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+case "${1:-}" in
+    "") ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "The installer takes no options; just run: ./installer" >&2; exit 2 ;;
+esac
+
+# shellcheck source=files/freevpn-installer/lib
+. "$HERE/files/freevpn-installer/lib"
+# The runtime library from this checkout (the installed copy is the same file)
+FREEVPN_LIB=$HERE/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn
+# shellcheck source=files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+. "$FREEVPN_LIB/common"
+# Started as a normal user: asks for the password and runs again as root
+freevpn_as_root
+
+export FREEVPN_ASSUME_YES=0
+
+### CHOICE ###
+
+read_choice() {
+    local choice
+    while :; do
+        if ! read -r -p "Enter your choice (1-2): " choice; then
+            echo "No choice entered. Nothing was changed." >&2
+            exit 1
+        fi
+        case "$choice" in
+            1) FREEVPN_HARDWARE=desktop; return 0 ;;
+            2) FREEVPN_HARDWARE=laptop; return 0 ;;
+        esac
+        echo "Enter 1 or 2." >&2
+    done
+}
+
+if [ -z "${FREEVPN_HARDWARE:-}" ]; then
+    bold "Select a Free-VPN Server"
+    echo "1. DESKTOP"
+    echo "2. LAPTOP"
+    read_choice
+fi
+export FREEVPN_HARDWARE
+
+# What is installed must reach the disk, not the RAM the server runs from: start again in a
+# private mount namespace without the RAM mounts (downloads stay in RAM there). A checkout
+# that only exists in RAM is copied to /run first, where that namespace still finds it.
+if [ "${FREEVPN_ON_DISK:-0}" != 1 ]; then
+    if [ -s /run/ramoverlay/mounts ]; then
+        copy=$(mktemp -d /run/freevpn-installer.XXXXXX) || die "cannot copy the installer to /run"
+        tar -C "$HERE" --exclude=.git -cf - . | tar -C "$copy" -xf - || die "cannot copy the installer to /run"
+        FREEVPN_SELF=$copy/installer freevpn_on_disk
+    fi
+    freevpn_on_disk
+fi
+freevpn_on_disk    # inside: downloads and temporary files in RAM
+
+# shellcheck source=files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates
+. "$HERE/files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates"
+for f in "$HERE"/files/freevpn-installer/phase*; do
+    # shellcheck disable=SC1090
+    . "$f"
+done
+
+freevpn() { FREEVPN_LIB=/usr/local/lib/freevpn /usr/local/bin/freevpn "$@"; }
+
+DISTRO=$(detect_distro)
+INIT_SYSTEM=$(detect_init_system)
+export FREEVPN_INIT=$INIT_SYSTEM
+case "$INIT_SYSTEM" in
+    systemd|openrc|runit|dinit|s6) ;;
+    *) die "could not tell which init system runs this machine" ;;
+esac
+bold "Free-VPN server install ($FREEVPN_HARDWARE) on $DISTRO with $INIT_SYSTEM"
+system_upgrade
+
+for phase in 1 2 3 4; do
+    "phase$phase"
+    echo
+    bash "$HERE/verify" --phase "$phase" ||
+        die "phase $phase verification failed (see above). Fix it, then run ./installer again"
+    echo
+done
+
+freevpn_load
+if [ "${#FREEVPN_FAILED[@]}" -gt 0 ]; then
+    warn "finished, but these did not install or start: ${FREEVPN_FAILED[*]}"
+else
+    bold "The Free-VPN server is installed."
+fi
+echo "Next:"
+echo "  - Move the client file to the desktop before rebooting (it is kept only in RAM):"
+echo "      freevpn peer show desktop > /path/to/usb-stick/freevpn-desktop.conf"
+echo "    then on the desktop: ./client-installer"
+echo "  - Reboot. From then on the server runs from RAM; afterwards run: ./verify"
+echo "  - More people/devices: freevpn peer add NAME   (phones: freevpn peer show NAME --qr)"
+echo "  - I2PSnark (admin devices): http://$WG_ADDR:$I2P_CONSOLE_PORT/i2psnark/"

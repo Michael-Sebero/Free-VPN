@@ -1,0 +1,759 @@
+#!/bin/bash
+# overlay: runs the whole system from RAM. Everything written while it runs is gone at the
+# next boot, so less is left on the SSD to recover, the SSD wears less and nothing an intruder
+# changes survives a reboot.
+#
+#   RAM overlays, never written      /etc  /usr  /opt  /var  /home  /root: the disk copies are
+#   back to disk:                    read as they are, every change lives in RAM only
+#   tmpfs (RAM, empty at boot):      /tmp  /var/tmp  /var/cache (pacman's downloads included)
+#   kept on disk (bound through):    the paths in KEEP_ON_DISK below (keys, peers, network
+#                                    settings) and every ~/.ssh, so they survive reboots
+#   not overlaid:                    /boot  /srv (served data, such as downloads)  /mnt
+#   every 30 s:                      deletes files in the tmpfs mounts that are older than 5
+#                                    minutes and that no process has open
+#
+# Stopping the daemon leaves the RAM mounts in place (the disk copies must not reappear under
+# the running system); they go when the machine powers off. One daemon runs at a time.
+#
+#   overlay                     the daemon (started at boot by the freevpn-overlay service)
+#   overlay status              what is in RAM
+#   overlay log [N]             the last N log lines (the log is in RAM: /run)
+#   overlay ondisk COMMAND...   runs COMMAND with the overlays out of its way, so what it
+#                               writes reaches the disk (upgrades, installs); reboot afterwards
+#
+# This program is free software: you can redistribute it and/or modify it under the terms of
+# the GNU General Public License as published by the Free Software Foundation, version 3. It
+# is distributed WITHOUT ANY WARRANTY; see the GNU General Public License for details. The
+# license text is installed in /usr/local/share/licenses/overlay/LICENSE.
+
+set -o pipefail
+shopt -s nullglob
+
+MIMALLOC_LIB=""
+for _lib in /usr/lib/libmimalloc.so /usr/lib64/libmimalloc.so /usr/lib/*-linux-gnu/libmimalloc.so \
+    /usr/local/lib/libmimalloc.so /usr/lib/libmimalloc.so.[0-9]*; do
+    if [ -r "$_lib" ]; then
+        MIMALLOC_LIB=$_lib
+        break
+    fi
+done
+unset _lib
+PRELOAD=()
+[ -n "$MIMALLOC_LIB" ] && PRELOAD=(env "LD_PRELOAD=$MIMALLOC_LIB")
+FIND=("${PRELOAD[@]}" find)
+
+# USER MODIFICATION SECTION
+
+OVERLAY_BASE="/ram_overlay"
+LOWER_ROOT="/run/ramoverlay/lower"     # the disk copies, outside every overlaid directory
+RUN_DIR="/run/ramoverlay"
+STATE_FILE="/run/ramoverlay.state"
+DAEMON_PIDFILE="/run/ramoverlay-daemon.pid"
+LOG_FILE="/run/ramoverlay.log"    # in RAM
+
+# The tmpfs mounts (variables, so the tests can point them somewhere else)
+TMP_DIR="/tmp"
+VAR_TMP_DIR="/var/tmp"
+VAR_CACHE_DIR="/var/cache"
+
+# Limits as a share of RAM, not reservations: only what is written takes RAM
+TMP_SIZE="10%"
+VAR_TMP_SIZE="10%"
+VAR_CACHE_SIZE="10%"
+OVERLAY_BASE_SIZE="25%"
+
+CLEAN_INTERVAL=30
+STALE_MINUTES=5
+INUSE_RECHECK_SECONDS=300
+MEM_WARN_PERCENT=10
+
+CLEAN_SKIP_NAMES=(".X*-lock" ".s.PGSQL.*.lock")
+
+MIN_HUMAN_UID=1000
+
+# Leave /tmp on disk when a running process listens on a socket there (only matters when the
+# daemon starts on a running system rather than at boot)
+SKIP_TMP_WITH_LIVE_SOCKETS=1
+
+# RAM overlays that are never written back to disk
+OVERLAY_DIRS=(
+    "/etc"
+    "/usr"
+    "/opt"
+    "/var"
+    "/home"
+    "/root"
+)
+
+# Paths inside OVERLAY_DIRS that stay on disk: what is written there survives reboots
+KEEP_ON_DISK=(
+    "/etc/freevpn"                          # settings, keys and peers
+    "/etc/wireguard"                        # the tunnel
+    "/etc/NetworkManager/system-connections" # the LAN connection
+    "/etc/tlp.d"                            # laptop power settings
+    "/var/lib/freevpn"                      # upgrade state
+)
+
+# These names, directly in an overlaid directory or one level down (/root/.ssh,
+# /home/NAME/.ssh), stay on disk
+KEEP_ON_DISK_NAMES=(".ssh")
+
+# Filled from KEEP_ON_DISK and KEEP_ON_DISK_NAMES
+EXCLUDED_FROM_OVERLAY=()
+
+OVERLAY_MOUNT_OPTS=(
+    "redirect_dir=nofollow,metacopy=off,index=off,xino=auto"
+    "redirect_dir=off"
+    ""
+)
+
+# "" reads the accounts with getent; the tests point it at a file
+PASSWD_FILE=""
+
+MOUNTS_FILE=""
+DAEMON_LOCK=""
+SNOOZE_FD=""
+MEM_LOW=0
+KEPT_SIG=""
+KEPT_AT=0
+INUSE_WARNED=0
+ACTIVE=()
+declare -A MT_FSTYPE=()
+declare -A MT_DEV=()
+declare -A INUSE_SET=()
+
+init_paths() {
+    MOUNTS_FILE="$RUN_DIR/mounts"
+    DAEMON_LOCK="$RUN_DIR/daemon.lock"
+}
+
+log() {
+    local line
+    printf -v line '[%(%Y-%m-%d %H:%M:%S)T] %s' -1 "$*"
+    printf '%s\n' "$line"
+    { printf '%s\n' "$line" >> "$LOG_FILE"; } 2>/dev/null
+    return 0
+}
+
+check_root() {
+    [ "$EUID" -eq 0 ] && return 0
+    echo "FAIL: must be run as root" >&2
+    return 1
+}
+
+# "overlay status" or "overlay log" typed as a normal user: asks for the password and runs
+# again as root (doas when it is set up, otherwise sudo, otherwise su)
+as_root() {
+    local self=$0 doas
+    [ "$EUID" -eq 0 ] && return 0
+    [[ $self == */* ]] || self=./$self
+    doas=$(command -v doas 2>/dev/null)
+    if [ -n "$doas" ] && [ -u "$doas" ] && [ -e /etc/doas.conf ]; then
+        exec "$doas" "$self" "$@"
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        exec sudo "$self" "$@"
+    fi
+    exec su root -c "$(printf '%q ' "$self" "$@")"
+}
+
+snooze() {
+    [ -n "$SNOOZE_FD" ] || exec {SNOOZE_FD}<> <(:)
+    read -r -t "$1" -u "$SNOOZE_FD" _ 2>/dev/null
+    return 0
+}
+
+valid_dir() {
+    case $1 in
+        /|*/|*//*|*/./*|*/../*|*/.|*/..|*[,:\\[:space:]]*) return 1 ;;
+        /*) return 0 ;;
+    esac
+    return 1
+}
+
+validate_config() {
+    local -a keep=()
+    local d o bad
+    for d in "${OVERLAY_DIRS[@]}"; do
+        if ! valid_dir "$d"; then
+            log "ERROR: ignoring OVERLAY_DIRS entry '$d' (needs an absolute path without a trailing slash, '.', '..', commas, colons, backslashes or whitespace)"
+            continue
+        fi
+        bad=0
+        for o in "${OVERLAY_DIRS[@]}" "${keep[@]}"; do
+            [[ $d == "$o"/* ]] && bad=1
+        done
+        for o in "${keep[@]}"; do
+            [ "$o" = "$d" ] && bad=1
+        done
+        if [ "$bad" -eq 1 ]; then
+            log "ERROR: ignoring OVERLAY_DIRS entry $d (duplicate or nested inside another entry)"
+            continue
+        fi
+        keep+=("$d")
+    done
+    OVERLAY_DIRS=("${keep[@]}")
+}
+
+load_mount_table() {
+    local _id _pid dev _root mp _opts rest
+    MT_FSTYPE=()
+    MT_DEV=()
+    while read -r _id _pid dev _root mp _opts rest; do
+        mp=${mp//\\/\\0}
+        printf -v mp '%b' "$mp"
+        rest=" $rest"
+        rest=${rest#* - }
+        MT_FSTYPE[$mp]=${rest%% *}
+        MT_DEV[$mp]=$dev
+    done < /proc/self/mountinfo
+}
+
+is_our_overlay() {
+    local fs src
+    read -r fs src < <(findmnt -n -o FSTYPE,SOURCE --mountpoint "$1" 2>/dev/null | tail -n1)
+    [ "$fs" = overlay ] && [ "$src" = "ramoverlay${1//\//_}" ]
+}
+
+track() {
+    printf '%s\t%s\t%s\n' "$1" "$2" "${3:--}" >> "$MOUNTS_FILE"
+}
+
+load_active() {
+    local k t _
+    ACTIVE=()
+    [ -f "$MOUNTS_FILE" ] || return 0
+    while IFS=$'\t' read -r k t _; do
+        [ "$k" = overlay ] && ACTIVE+=("$t")
+    done < "$MOUNTS_FILE"
+}
+
+umount_path() {
+    mountpoint -q -- "$1" 2>/dev/null || return 0
+    if umount "$1" 2>/dev/null; then
+        log "Unmounted $1"
+        return 0
+    fi
+    if umount -l "$1" 2>/dev/null; then
+        log "WARNING: $1 was busy and has been lazily detached"
+        return 2
+    fi
+    log "ERROR: could not unmount $1"
+    return 1
+}
+
+bind_mount() {
+    mount --bind "$1" "$2" || return 1
+    track "$3" "$2" "${4:-}"
+}
+
+mount_tmpfs() {
+    local dir=$1 opts="size=$2,mode=$3${4:+,$4}"
+    mkdir -p -- "$dir" || return 1
+    if mountpoint -q -- "$dir"; then
+        log "$dir is already a mountpoint, leaving it alone"
+        return 0
+    fi
+    if mount -t tmpfs -o "$opts,noswap,nosuid,nodev" tmpfs "$dir" 2>/dev/null ||
+        mount -t tmpfs -o "$opts,nosuid,nodev" tmpfs "$dir"; then
+        track tmpfs "$dir"
+        log "Mounted tmpfs on $dir ($opts)"
+        return 0
+    fi
+    log "ERROR: failed to mount tmpfs on $dir"
+    return 1
+}
+
+# A live process listening on a socket under /tmp would lose it under a fresh tmpfs: anything
+# that connects later finds nothing. /proc/net/unix only lists sockets that are bound right
+# now. Sets REPLY to the first one found.
+tmp_socket_in_use() {
+    local _num _ref _proto _flags _type _st _ino path
+    REPLY=""
+    while read -r _num _ref _proto _flags _type _st _ino path; do
+        if [[ $path == "$TMP_DIR"/* ]]; then
+            REPLY=$path
+            return 0
+        fi
+    done < /proc/net/unix
+    return 1
+}
+
+# Mounted after the overlays, on top of them
+start_tmpfs_mounts() {
+    if [ "$SKIP_TMP_WITH_LIVE_SOCKETS" -eq 1 ] && ! mountpoint -q -- "$TMP_DIR" && tmp_socket_in_use; then
+        log "A running process listens on $REPLY: leaving $TMP_DIR on disk until the next boot"
+    else
+        mount_tmpfs "$TMP_DIR" "$TMP_SIZE" 1777 || log "WARNING: $TMP_DIR stays on disk"
+    fi
+    mount_tmpfs "$VAR_TMP_DIR" "$VAR_TMP_SIZE" 1777 || log "WARNING: $VAR_TMP_DIR stays on disk"
+    mount_tmpfs "$VAR_CACHE_DIR" "$VAR_CACHE_SIZE" 0755 || log "WARNING: $VAR_CACHE_DIR stays on disk"
+}
+
+# Collects "st_dev:inode" of every regular file that some process has open
+# (/proc/PID/fd) or memory-mapped (/proc/PID/maps), limited to the devices
+# passed in. $1: st_dev numbers (decimal, as find's %D prints them),
+# $2: "maj:min=st_dev" pairs with maj:min in hex the way /proc/PID/maps
+# prints them. Returns 1 if /proc showed no open files at all, which only
+# happens when reading it failed, so the caller doesn't treat everything as unused.
+build_inuse_index() {
+    local key seen=0
+    local -a fd_dirs=(/proc/[0-9]*/fd) maps=(/proc/[0-9]*/maps)
+    INUSE_SET=()
+    [ ${#fd_dirs[@]} -gt 0 ] && [ ${#maps[@]} -gt 0 ] || return 1
+    while IFS= read -r key; do
+        case $key in
+            seen\ *) seen=${key#seen } ;;
+            *) INUSE_SET[$key]=1 ;;
+        esac
+    done < <(
+        {
+            "${FIND[@]}" -L "${fd_dirs[@]}" -mindepth 1 -maxdepth 1 -type f -printf 'f %D %i\n' 2>/dev/null
+            cat -- "${maps[@]}" 2>/dev/null
+        } | awk -v dec="$1" -v hex="$2" '
+            BEGIN {
+                n = split(dec, a, " ")
+                for (i = 1; i <= n; i++) want[a[i]] = 1
+                n = split(hex, a, " ")
+                for (i = 1; i <= n; i++) { split(a[i], kv, "="); map[kv[1]] = kv[2] }
+            }
+            $1 == "f" { fds++; if (!($2 in want)) next; k = $2 ":" $3 }
+            $1 != "f" { if ($5 == 0 || !($4 in map)) next; k = map[$4] ":" $5 }
+            !dup[k]++ { print k }
+            END { print "seen " fds + 0 }'
+    )
+    [ "$seen" -gt 0 ]
+}
+
+# glibc's makedev(): "maj:min" from mountinfo -> st_dev as find's %D prints it
+st_dev_of() {
+    local maj=${1%%:*} min=${1#*:}
+    REPLY=$(( ((maj & 0xfff) << 8) | ((maj & 0xfffff000) << 32) | (min & 0xff) | ((min & 0xffffff00) << 12) ))
+}
+
+cleanup_stale_files() {
+    local -a roots=() skip=() keys=() paths=() doomed=()
+    local -A devs=()
+    local d mp rec key sig="" kept="" decs="" hexes="" hex i
+    load_mount_table
+    for d in "$TMP_DIR" "$VAR_TMP_DIR" "$VAR_CACHE_DIR"; do
+        [ "${MT_FSTYPE[$d]:-}" = tmpfs ] && roots+=("$d")
+    done
+    [ ${#roots[@]} -gt 0 ] || return 0
+    for d in "${CLEAN_SKIP_NAMES[@]}"; do
+        skip+=(! -name "$d")
+    done
+
+    while IFS= read -r -d '' rec; do
+        key=${rec%% *}
+        keys+=("$key")
+        paths+=("${rec#* }")
+        devs[${key%%:*}]=1
+        sig+=" $key"
+    done < <("${FIND[@]}" "${roots[@]}" -xdev -mindepth 1 -type f -mmin +"$STALE_MINUTES" "${skip[@]}" \
+        -printf '%D:%i %p\0' 2>/dev/null)
+    if [ ${#keys[@]} -eq 0 ]; then
+        KEPT_SIG=""
+        return 0
+    fi
+
+    # Every stale file is one that was still open at the last scan: nothing
+    # new to delete, so don't rescan /proc until INUSE_RECHECK_SECONDS pass.
+    if [ "$sig" = "$KEPT_SIG" ] && [ $((SECONDS - KEPT_AT)) -lt "$INUSE_RECHECK_SECONDS" ]; then
+        return 0
+    fi
+
+    decs=" ${!devs[*]}"
+    for d in "${roots[@]}"; do
+        mp=${MT_DEV[$d]:-}
+        [[ $mp =~ ^[0-9]+:[0-9]+$ ]] || continue
+        printf -v hex '%02x:%02x' "${mp%%:*}" "${mp#*:}"
+        st_dev_of "$mp"
+        hexes+=" $hex=$REPLY"
+    done
+
+    if ! build_inuse_index "$decs" "$hexes"; then
+        [ "$INUSE_WARNED" -eq 1 ] || log "WARNING: could not list open files from /proc, skipping tmpfs cleanup"
+        INUSE_WARNED=1
+        return 0
+    fi
+    INUSE_WARNED=0
+    for i in "${!keys[@]}"; do
+        if [ -n "${INUSE_SET[${keys[i]}]+x}" ]; then
+            kept+=" ${keys[i]}"
+        else
+            doomed+=("${paths[i]}")
+        fi
+    done
+    KEPT_SIG=$kept
+    KEPT_AT=$SECONDS
+    [ ${#doomed[@]} -gt 0 ] || return 0
+    printf '%s\0' "${doomed[@]}" | xargs -0 -r rm -f --
+    log "Deleted ${#doomed[@]} unopened file(s) older than ${STALE_MINUTES}m from tmpfs"
+}
+
+check_memory_pressure() {
+    local key val _ avail=0 total=0 pct
+    while read -r key val _; do
+        case $key in
+            MemTotal:) total=$val ;;
+            MemAvailable:) avail=$val ;;
+        esac
+    done < /proc/meminfo
+    [ "$total" -gt 0 ] || return 0
+    pct=$((avail * 100 / total))
+    if [ "$pct" -lt "$MEM_WARN_PERCENT" ]; then
+        [ "$MEM_LOW" -eq 1 ] || log "WARNING: low memory (${pct}% available). tmpfs and overlay contents are not reclaimable like page cache; the OOM killer may pick Tor or I2P."
+        MEM_LOW=1
+    elif [ "$MEM_LOW" -eq 1 ]; then
+        MEM_LOW=0
+        log "Memory recovered (${pct}% available)"
+    fi
+}
+
+# The accounts whose homes are checked before /home and /root go into RAM
+passwd_entries() {
+    if [ -n "$PASSWD_FILE" ]; then
+        cat -- "$PASSWD_FILE"
+    else
+        getent passwd
+    fi
+}
+
+under_overlay() {
+    local d
+    for d in "${OVERLAY_DIRS[@]}"; do
+        [ "$1" = "$d" ] || [[ $1 == "$d"/* ]] && return 0
+    done
+    return 1
+}
+
+# Root and every human account get their home and ~/.ssh on disk before the overlays
+# go up. A user added while the overlay was active got a home in RAM only, gone at the next
+# boot; and keys put in ~/.ssh must survive reboots.
+prepare_homes() {
+    local user _pw uid gid _gecos home _shell
+    while IFS=: read -r user _pw uid gid _gecos home _shell; do
+        [[ $uid =~ ^[0-9]+$ ]] && [[ $gid =~ ^[0-9]+$ ]] || continue
+        if [ "$uid" -ne 0 ] && { [ "$uid" -lt "$MIN_HUMAN_UID" ] || [ "$uid" -ge 65534 ]; }; then
+            continue
+        fi
+        valid_dir "$home" && under_overlay "$home" || continue
+        [ -L "$home" ] && continue
+        if [ ! -d "$home" ]; then
+            if mkdir -p -- "$home"; then
+                [ -d /etc/skel ] && cp -a /etc/skel/. "$home"/ 2>/dev/null
+                chown -R "$uid:$gid" -- "$home"
+                chmod 0700 -- "$home"
+                log "Created the missing home $home on disk (for $user)"
+            else
+                log "WARNING: could not create the home $home for $user"
+                continue
+            fi
+        fi
+        if [ ! -e "$home/.ssh" ] && [ ! -L "$home/.ssh" ]; then
+            install -d -m 0700 -o "$uid" -g "$gid" -- "$home/.ssh" &&
+                log "Created $home/.ssh on disk (for $user's SSH keys)"
+        fi
+    done < <(passwd_entries)
+}
+
+# KEEP_ON_DISK, then KEEP_ON_DISK_NAMES inside the overlaid directories and one level down
+collect_keep_on_disk() {
+    local d base name e known
+    EXCLUDED_FROM_OVERLAY=()
+    for d in "${KEEP_ON_DISK[@]}"; do
+        valid_dir "$d" && under_overlay "$d" && [ -d "$d" ] && [ ! -L "$d" ] || continue
+        EXCLUDED_FROM_OVERLAY+=("$d")
+    done
+    for d in "${OVERLAY_DIRS[@]}"; do
+        for base in "$d" "$d"/*; do
+            [ -d "$base" ] && [ ! -L "$base" ] || continue
+            for name in "${KEEP_ON_DISK_NAMES[@]}"; do
+                [ -d "$base/$name" ] && [ ! -L "$base/$name" ] || continue
+                known=0
+                for e in "${EXCLUDED_FROM_OVERLAY[@]}"; do
+                    [ "$e" = "$base/$name" ] && known=1
+                done
+                [ "$known" -eq 1 ] || EXCLUDED_FROM_OVERLAY+=("$base/$name")
+            done
+        done
+    done
+}
+
+apply_overlay_excludes() {
+    local dir=$1 e
+    for e in "${EXCLUDED_FROM_OVERLAY[@]}"; do
+        [[ $e == "$dir"/* ]] || continue
+        if [ ! -e "$LOWER_ROOT$e" ]; then
+            log "$e not found, skipping overlay exclusion"
+        elif mountpoint -q -- "$e"; then
+            log "$e is already a mountpoint, skipping overlay exclusion"
+        elif bind_mount "$LOWER_ROOT$e" "$e" exclude "$dir"; then
+            log "Excluded $e from the RAM overlay (bound to disk)"
+        else
+            log "ERROR: failed to exclude $e from the overlay"
+        fi
+    done
+}
+
+create_overlay_base() {
+    mkdir -p -- "$OVERLAY_BASE" "$LOWER_ROOT" || return 1
+    chmod 0700 "$LOWER_ROOT" 2>/dev/null
+    if mountpoint -q -- "$OVERLAY_BASE"; then
+        log "ERROR: $OVERLAY_BASE is already mounted by something else, refusing to reuse it"
+        return 1
+    fi
+    if mount -t tmpfs -o "size=$OVERLAY_BASE_SIZE,mode=0700,noswap" tmpfs "$OVERLAY_BASE" 2>/dev/null \
+        || mount -t tmpfs -o "size=$OVERLAY_BASE_SIZE,mode=0700" tmpfs "$OVERLAY_BASE"; then
+        track base "$OVERLAY_BASE"
+        log "Mounted tmpfs at $OVERLAY_BASE (size=$OVERLAY_BASE_SIZE)"
+        return 0
+    fi
+    log "ERROR: failed to mount tmpfs at $OVERLAY_BASE"
+    return 1
+}
+
+mount_overlay_dir() {
+    local dir=$1
+    local upper="$OVERLAY_BASE/upper$dir" work="$OVERLAY_BASE/work$dir" lower="$LOWER_ROOT$dir"
+    local opts="" ok=0
+    if [ "$(findmnt -n -o FSTYPE --mountpoint "$dir" 2>/dev/null | tail -n1)" = overlay ]; then
+        log "ERROR: $dir already has an overlay this daemon did not mount, skipping it"
+        return 1
+    fi
+    if mountpoint -q -- "$lower"; then
+        log "ERROR: $lower is already mounted but not tracked, skipping $dir"
+        return 1
+    fi
+    mkdir -p -- "$upper" "$work" "$lower" || return 1
+    if ! bind_mount "$dir" "$lower" lower "$dir"; then
+        log "ERROR: failed to bind-mount $dir -> $lower"
+        return 1
+    fi
+    # The top of the RAM layer takes the real directory's owner and mode
+    chown --reference="$lower" -- "$upper" 2>/dev/null && chmod --reference="$lower" -- "$upper" 2>/dev/null ||
+        log "WARNING: could not copy owner/mode of $dir to its upper layer"
+
+    for opts in "${OVERLAY_MOUNT_OPTS[@]}"; do
+        if mount -t overlay "ramoverlay${dir//\//_}" \
+            -o "lowerdir=$lower,upperdir=$upper,workdir=$work${opts:+,$opts},noatime" "$dir" 2>/dev/null; then
+            ok=1
+            break
+        fi
+    done
+    if [ "$ok" -eq 0 ]; then
+        umount_path "$lower"
+        log "ERROR: overlay mount on $dir failed, writes go straight to disk"
+        return 1
+    fi
+    track overlay "$dir" "$dir"
+    apply_overlay_excludes "$dir"
+    log "Mounted RAM overlay on $dir, never written back (${opts:-kernel default options})"
+}
+
+# Only for mounts a previous instance left incomplete (an overlay someone unmounted).
+# Nothing is synced: what was in RAM is dropped, as it would be at the next boot.
+teardown_mounts() {
+    local -a kinds=() targets=()
+    local k t _ i
+    [ -s "$MOUNTS_FILE" ] || { rm -f -- "$MOUNTS_FILE" "$STATE_FILE"; return 0; }
+    while IFS=$'\t' read -r k t _; do
+        kinds+=("$k")
+        targets+=("$t")
+    done < "$MOUNTS_FILE"
+    for ((i = ${#kinds[@]} - 1; i >= 0; i--)); do
+        umount_path "${targets[i]}"
+    done
+    rm -f -- "$MOUNTS_FILE" "$STATE_FILE"
+}
+
+adopt_existing() {
+    local dir ok=1
+    load_active
+    for dir in "${ACTIVE[@]}"; do
+        is_our_overlay "$dir" || ok=0
+    done
+    if [ "$ok" -eq 1 ] && [ -s "$STATE_FILE" ]; then
+        log "Adopting the RAM mounts left by a previous daemon instance"
+        return 0
+    fi
+    log "Mounts left by a previous daemon instance are incomplete, tearing them down first"
+    teardown_mounts
+    return 1
+}
+
+start_overlay() {
+    local dir failed=0 state=active
+    if [ -s "$MOUNTS_FILE" ] && adopt_existing; then
+        return 0
+    fi
+    log "Starting the RAM mounts..."
+    KEPT_SIG=""
+    : > "$MOUNTS_FILE"
+
+    prepare_homes
+    collect_keep_on_disk
+    if ! create_overlay_base; then
+        failed=${#OVERLAY_DIRS[@]}
+    else
+        for dir in "${OVERLAY_DIRS[@]}"; do
+            if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+                log "WARNING: $dir is not a directory, skipping"
+                failed=$((failed + 1))
+                continue
+            fi
+            mount_overlay_dir "$dir" || failed=$((failed + 1))
+        done
+    fi
+    start_tmpfs_mounts
+
+    load_active
+    if [ "$failed" -gt 0 ]; then
+        state=degraded
+        log "WARNING: $failed overlay(s) not mounted, those directories are written straight to disk"
+    fi
+    printf '%s\nstarted=%(%s)T\n' "$state" -1 > "$STATE_FILE"
+    [ ${#ACTIVE[@]} -gt 0 ] && log "RAM overlay active on ${ACTIVE[*]}, never written back (RAM limit $OVERLAY_BASE_SIZE at $OVERLAY_BASE)"
+    return 0
+}
+
+# The daemon stops, the RAM mounts stay: they go when the machine powers off
+daemon_exit() {
+    trap '' TERM INT HUP
+    trap - EXIT
+    log "Daemon stopping; the RAM mounts stay in place until the machine powers off"
+    rm -f -- "$DAEMON_PIDFILE"
+    exit 0
+}
+
+cli_status() {
+    local dir state=inactive pid n e
+    [ -s "$STATE_FILE" ] && read -r state < "$STATE_FILE"
+    if [ -s "$DAEMON_PIDFILE" ] && read -r pid < "$DAEMON_PIDFILE" && kill -0 "$pid" 2>/dev/null; then
+        printf '%-12s PASS  running, PID %s, state %s\n' daemon "$pid" "$state"
+    else
+        printf '%-12s FAIL  not running, state %s\n' daemon "$state"
+    fi
+    for dir in "$TMP_DIR" "$VAR_TMP_DIR" "$VAR_CACHE_DIR"; do
+        if [ "$(findmnt -n -o FSTYPE --mountpoint "$dir" 2>/dev/null | tail -n1)" = tmpfs ]; then
+            printf '%-12s PASS  tmpfs, %s\n' "$dir" "$(df -h --output=used,size "$dir" 2>/dev/null | tail -n1 | awk '{print $1 " of " $2 " used"}')"
+        else
+            printf '%-12s FAIL  on disk\n' "$dir"
+        fi
+    done
+    for dir in "${OVERLAY_DIRS[@]}"; do
+        if ! is_our_overlay "$dir"; then
+            printf '%-12s FAIL  no RAM overlay, writes go straight to disk\n' "$dir"
+            continue
+        fi
+        n=$("${FIND[@]}" "$OVERLAY_BASE/upper$dir" -mindepth 1 2>/dev/null | wc -l)
+        printf '%-12s PASS  RAM overlay, never written back, %s entries in RAM\n' "$dir" "$n"
+    done
+    collect_keep_on_disk_from_mounts
+    for e in "${EXCLUDED_FROM_OVERLAY[@]}"; do
+        printf '%-12s PASS  kept on disk: %s\n' "" "$e"
+    done
+}
+
+collect_keep_on_disk_from_mounts() {
+    local k t _
+    EXCLUDED_FROM_OVERLAY=()
+    [ -f "$MOUNTS_FILE" ] || return 0
+    while IFS=$'\t' read -r k t _; do
+        [ "$k" = exclude ] && EXCLUDED_FROM_OVERLAY+=("$t")
+    done < "$MOUNTS_FILE"
+}
+
+# Runs a command in a private mount namespace where every RAM mount is detached, so it sees
+# and writes the disk itself. The running system keeps its RAM view until the next boot.
+cli_ondisk() {
+    local -a kinds=() targets=()
+    local k t _ i
+    if [ $# -eq 0 ]; then
+        echo "Usage: overlay ondisk COMMAND [ARGS...]" >&2
+        exit 1
+    fi
+    if [ -z "${RAMOVERLAY_PRIVATE:-}" ]; then
+        export RAMOVERLAY_PRIVATE=1 RAMOVERLAY_PWD=$PWD
+        exec unshare --mount --propagation private -- "$0" ondisk "$@"
+    fi
+    unset RAMOVERLAY_PRIVATE
+    cd / || exit 1
+    if [ -s "$MOUNTS_FILE" ]; then
+        while IFS=$'\t' read -r k t _; do
+            kinds+=("$k")
+            targets+=("$t")
+        done < "$MOUNTS_FILE"
+        for ((i = ${#targets[@]} - 1; i >= 0; i--)); do
+            umount -l -- "${targets[i]}" 2>/dev/null
+        done
+    fi
+    cd -- "$RAMOVERLAY_PWD" 2>/dev/null || cd /
+    unset RAMOVERLAY_PWD
+    exec "$@"
+}
+
+cli_log() {
+    local n=${1:-50}
+    [[ $n =~ ^[0-9]+$ ]] || n=50
+    if [ -f "$LOG_FILE" ]; then
+        tail -n "$n" -- "$LOG_FILE"
+        exit 0
+    fi
+    echo "No log file at $LOG_FILE yet." >&2
+    exit 1
+}
+
+main() {
+    init_paths
+    validate_config
+    case "${1:-}" in
+        status)
+            as_root "$@"
+            cli_status
+            exit 0
+            ;;
+        log)
+            as_root "$@"
+            cli_log "${2:-}"
+            ;;
+        ondisk)
+            as_root "$@"
+            shift
+            cli_ondisk "$@"
+            ;;
+        "") ;;
+        *)
+            echo "Usage: $0 [status|log [N]|ondisk COMMAND...]" >&2
+            echo "  (no argument)  run the daemon" >&2
+            exit 1
+            ;;
+    esac
+
+    check_root || exit 1
+    mkdir -p -- "$RUN_DIR" "${LOG_FILE%/*}" || exit 1
+    chmod 0700 "$RUN_DIR"
+    exec 9> "$DAEMON_LOCK"
+    if ! flock -n 9; then
+        log "Another instance holds $DAEMON_LOCK - exiting"
+        exit 0
+    fi
+    printf '%s\n' "$$" > "$DAEMON_PIDFILE"
+    trap '' PIPE
+    trap daemon_exit EXIT TERM INT HUP
+
+    log "RAM overlay daemon started (PID $$)"
+    log "tmpfs: $TMP_DIR $VAR_TMP_DIR $VAR_CACHE_DIR; overlays (never written back): ${OVERLAY_DIRS[*]}"
+    start_overlay
+
+    while :; do
+        snooze "$CLEAN_INTERVAL"
+        cleanup_stale_files
+        check_memory_pressure
+    done
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    main "$@"
+fi

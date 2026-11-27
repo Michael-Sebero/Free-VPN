@@ -1,0 +1,896 @@
+#!/bin/bash
+# Free-VPN runtime library.
+# Sourced by svc, watchdog, freevpn and verify. Every path can be overridden from the
+# environment so the test suite can run against a scratch directory instead of /.
+
+FREEVPN_ETC=${FREEVPN_ETC:-/etc/freevpn}
+FREEVPN_CONF=${FREEVPN_CONF:-$FREEVPN_ETC/gateway.conf}
+FREEVPN_GEN=${FREEVPN_GEN:-$FREEVPN_ETC/generated}
+FREEVPN_PEERS=${FREEVPN_PEERS:-$FREEVPN_ETC/peers}
+FREEVPN_KEYS=${FREEVPN_KEYS:-$FREEVPN_ETC/keys}
+FREEVPN_RAM=${FREEVPN_RAM:-/run/freevpn}
+FREEVPN_LOG=${FREEVPN_LOG:-$FREEVPN_RAM/log}
+# Client configurations hold the client's private key: RAM only, gone at the next reboot
+FREEVPN_CLIENTS=${FREEVPN_CLIENTS:-$FREEVPN_RAM/clients}
+FREEVPN_STATE=${FREEVPN_STATE:-/var/lib/freevpn}
+FREEVPN_WG_DIR=${FREEVPN_WG_DIR:-/etc/wireguard}
+FREEVPN_NM_DIR=${FREEVPN_NM_DIR:-/etc/NetworkManager/system-connections}
+FREEVPN_TLP_DIR=${FREEVPN_TLP_DIR:-/etc/tlp.d}
+FREEVPN_FIREWALL=${FREEVPN_FIREWALL:-$FREEVPN_ETC/nftables/gateway.nft}
+I2P_HOME=${I2P_HOME:-/opt/i2p}
+# Tor pluggable transports (lyrebird) and built-in bridges, from the signed tor-expert-bundle
+FREEVPN_PT_DIR=${FREEVPN_PT_DIR:-/opt/freevpn-pt}
+FREEVPN_RESOLV=${FREEVPN_RESOLV:-/etc/resolv.conf}
+FREEVPN_PACMAN_CONF=${FREEVPN_PACMAN_CONF:-/etc/pacman.conf}
+FREEVPN_SERVICES="freevpn-overlay freevpn-firewall freevpn-wireguard freevpn-tor freevpn-i2p freevpn-watchdog freevpn-powerkey"
+
+### ROOT ###
+
+# The commands the admin types (installer, verify, upgrade, freevpn) run as root by themselves:
+# started as a normal user, they ask for the password and start again as root. doas when it
+# is set up, otherwise sudo, otherwise su (root's password).
+freevpn_as_root() {
+    local self=$0 doas
+    [ "$EUID" -eq 0 ] && return 0
+    [[ $self == */* ]] || self=./$self
+    doas=$(command -v doas 2>/dev/null)
+    if [ -n "$doas" ] && [ -u "$doas" ] && [ -e /etc/doas.conf ]; then
+        exec "$doas" "$self" "$@"
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        exec sudo "$self" "$@"
+    fi
+    exec su root -c "$(printf '%q ' "$self" "$@")"
+}
+
+# The server runs from RAM (the overlay), so the installer and upgrade start again in a private
+# mount namespace without the RAM mounts: what they install reaches the disk. The reboot that
+# follows starts the server from it. FREEVPN_SELF: the program to start again (default $0).
+freevpn_on_disk() {
+    local self=${FREEVPN_SELF:-$0}
+    if [ "${FREEVPN_ON_DISK:-0}" = 1 ]; then
+        freevpn_downloads_in_ram
+        return 0
+    fi
+    self=$(readlink -f -- "$self")
+    export FREEVPN_ON_DISK=1
+    if [ -x /usr/local/bin/overlay ] && [ -s /run/ramoverlay/mounts ]; then
+        exec /usr/local/bin/overlay ondisk "$self" "$@"
+    fi
+    exec unshare --mount --propagation private -- "$self" "$@"
+}
+
+# Downloads and temporary files never reach the disk: inside that private namespace /tmp,
+# /var/tmp and pacman's download cache are tmpfs that only this command sees, and package
+# archives left on the disk are deleted. No package archive is kept.
+freevpn_downloads_in_ram() {
+    local d
+    [ "${FREEVPN_ON_DISK:-0}" = 1 ] || return 0
+    for d in /tmp /var/tmp; do
+        [ "$(findmnt -n -o FSTYPE --mountpoint "$d" 2>/dev/null | tail -n1)" = tmpfs ] && continue
+        mount -t tmpfs -o size=50%,mode=1777,nosuid,nodev tmpfs "$d" 2>/dev/null
+    done
+    for d in $(pacman-conf CacheDir 2>/dev/null || echo /var/cache/pacman/pkg); do
+        d=${d%/}
+        case "$d" in /*/*) ;; *) continue ;; esac
+        mkdir -p -- "$d" || continue
+        [ "$(findmnt -n -o FSTYPE --mountpoint "$d" 2>/dev/null | tail -n1)" = tmpfs ] && continue
+        find "$d" -xdev -mindepth 1 -delete 2>/dev/null
+        mount -t tmpfs -o size=75%,mode=0755,nosuid,nodev tmpfs "$d" 2>/dev/null ||
+            echo "Warning: could not put pacman's downloads in RAM ($d); they are deleted after use" >&2
+    done
+    # An earlier version kept pacman's cache in /persist
+    rm -rf /persist/var/cache/pacman 2>/dev/null
+    rmdir /persist/var/cache /persist/var /persist 2>/dev/null
+    return 0
+}
+
+### CONFIGURATION ###
+
+freevpn_defaults() {
+    LAN_IFACE=""
+    LAN_ADDR=""                 # static address with prefix, e.g. 192.168.1.50/24
+    LAN_GATEWAY=""
+    LAN_UUID=""
+    WG_IFACE=freevpn
+    WG_PORT=51820
+    WG_NET=10.66.66.0/24
+    WG_ADDR=10.66.66.1
+    WG_ALLOW_FROM=""            # further networks of the building's own (private) LAN that may reach WireGuard
+    TOR_TCP_PORTS="80 443 8080 8443"
+    TOR_TRANS_PORT=9040
+    TOR_DNS_PORT=5353
+    TOR_SOCKS_PORT=9050
+    TOR_CONTROL_PORT=9051
+    TOR_CLIENT_SOCKS_PORT=9150      # for Tor Browser on admin / --tor-browser peers
+    TOR_BRIDGES=none                # none | snowflake | obfs4 | meek | custom (/etc/freevpn/tor/bridges.txt)
+    TOR_VIRT_NET=10.192.0.0/10
+    TOR_ISOLATE_DEST=0
+    TOR_STATE_IN_RAM=1
+    BLOCK_PORT=9
+    I2P_PORT=""
+    I2P_CONSOLE_PORT=7657
+    I2P_PROXY_PORT=4444
+    I2P_SAM_PORT=7656           # I2P's SAM bridge: torrent clients on every VPN device (I2P only)
+    I2P_CONSOLE_USER=admin
+    I2P_STATE_IN_RAM=1
+    I2P_MAX_MEMORY=512
+    I2P_BW_IN=1024
+    I2P_BW_OUT=512
+    I2P_SHARE_PCT=80
+    I2P_VERSION=2.14.1
+    I2PSNARK_DIR=/srv/freevpn/i2psnark
+    I2PSNARK_UP_KBPS=256
+    RAM_SIZE=1G
+    RADIOS_OFF=1
+    LAN_SSH_FROM=""
+    BATTERY_SHUTDOWN_PCT=5
+    WATCHDOG_INTERVAL=15
+    I2P_ENABLED=1
+    ZRAM_SWAP=1
+    AUTO_UPDATE=1
+    AUTO_REBOOT_HOUR=4
+    FREEVPN_REPO=https://github.com/Michael-Sebero/Free-VPN   # what "upgrade" syncs to
+    FREEVPN_BRANCH=""                                         # empty: the repository's default branch
+}
+
+freevpn_load() {
+    freevpn_defaults
+    if [ -r "$FREEVPN_CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$FREEVPN_CONF"
+    fi
+    LAN_IP=${LAN_ADDR%/*}
+    LAN_PREFIX=${LAN_ADDR#*/}
+    [ "$LAN_PREFIX" = "$LAN_ADDR" ] && LAN_PREFIX=24
+    LAN_NET=""
+    [ -n "$LAN_IP" ] && LAN_NET=$(cidr_network "$LAN_IP/$LAN_PREFIX")
+    WG_PREFIX=${WG_NET#*/}
+    # Clients dial the LAN address: the server cannot be reached from outside the building's
+    # network (an older gateway.conf may still name a public address; it is not used)
+    WG_ENDPOINT=$LAN_IP
+    TOR_UID=$(id -u tor 2>/dev/null)
+    I2P_UID=$(id -u i2p 2>/dev/null)
+    PACMAN_UIDS=$(freevpn_pacman_uids)
+    if [ "$TOR_STATE_IN_RAM" = 1 ]; then
+        TOR_DATA_DIR=$FREEVPN_RAM/tor
+    else
+        TOR_DATA_DIR=$FREEVPN_STATE/tor
+    fi
+    if [ "$I2P_STATE_IN_RAM" = 1 ]; then
+        I2P_CONF_DIR=$FREEVPN_RAM/i2p
+    else
+        I2P_CONF_DIR=$FREEVPN_STATE/i2p
+    fi
+}
+
+# Prints one line per problem; returns non-zero if there is any.
+freevpn_validate() {
+    local bad=0 p
+    freevpn_valid_ifname "$LAN_IFACE" || { echo "LAN_IFACE '$LAN_IFACE' is not a valid interface name"; bad=1; }
+    freevpn_valid_ifname "$WG_IFACE" || { echo "WG_IFACE '$WG_IFACE' is not a valid interface name"; bad=1; }
+    valid_ipv4 "$LAN_IP" || { echo "LAN_ADDR '$LAN_ADDR' is not an IPv4 address with prefix"; bad=1; }
+    valid_prefix "$LAN_PREFIX" || { echo "LAN_ADDR prefix '/$LAN_PREFIX' is invalid"; bad=1; }
+    valid_ipv4 "$LAN_GATEWAY" || { echo "LAN_GATEWAY '$LAN_GATEWAY' is not an IPv4 address"; bad=1; }
+    valid_ipv4 "${WG_NET%/*}" && valid_prefix "$WG_PREFIX" || { echo "WG_NET '$WG_NET' is invalid"; bad=1; }
+    valid_ipv4 "$WG_ADDR" || { echo "WG_ADDR '$WG_ADDR' is invalid"; bad=1; }
+    if [ "$bad" -eq 0 ]; then
+        cidr_contains "$WG_NET" "$WG_ADDR" || { echo "WG_ADDR $WG_ADDR is outside WG_NET $WG_NET"; bad=1; }
+        cidrs_overlap "$WG_NET" "$LAN_NET" && { echo "WG_NET $WG_NET overlaps the LAN $LAN_NET"; bad=1; }
+        cidrs_overlap "$WG_NET" "$TOR_VIRT_NET" && { echo "WG_NET $WG_NET overlaps Tor's VirtualAddrNetwork $TOR_VIRT_NET"; bad=1; }
+        cidr_contains "$LAN_NET" "$LAN_GATEWAY" || { echo "LAN_GATEWAY $LAN_GATEWAY is outside $LAN_NET"; bad=1; }
+    fi
+    for p in "$WG_PORT" "$TOR_TRANS_PORT" "$TOR_DNS_PORT" "$TOR_SOCKS_PORT" "$TOR_CONTROL_PORT" \
+             "$BLOCK_PORT" "$I2P_PORT" "$I2P_CONSOLE_PORT" "$I2P_PROXY_PORT" "$I2P_SAM_PORT" $TOR_TCP_PORTS; do
+        valid_port "$p" || { echo "port '$p' is invalid"; bad=1; }
+    done
+    valid_port "$TOR_CLIENT_SOCKS_PORT" || { echo "TOR_CLIENT_SOCKS_PORT '$TOR_CLIENT_SOCKS_PORT' is invalid"; bad=1; }
+    case "$TOR_BRIDGES" in
+        none|snowflake|obfs4|meek|custom) ;;
+        *) echo "TOR_BRIDGES must be none, snowflake, obfs4, meek or custom"; bad=1 ;;
+    esac
+    # Only the building's own network may connect: private networks only, never the router
+    case "$WG_ALLOW_FROM" in auto|any) WG_ALLOW_FROM="" ;; esac
+    for p in $WG_ALLOW_FROM; do
+        if ! valid_ipv4 "${p%/*}" || { [ "$p" != "${p%/*}" ] && ! valid_prefix "${p#*/}"; }; then
+            echo "WG_ALLOW_FROM entry '$p' is not an IPv4 address or network"; bad=1
+        elif ! is_private_ipv4 "${p%/*}"; then
+            echo "WG_ALLOW_FROM entry '$p' is not a private network: the server only accepts its own LAN"; bad=1
+        fi
+    done
+    for p in $LAN_SSH_FROM; do
+        if ! valid_ipv4 "$p" || [ -z "$LAN_NET" ] || ! cidr_contains "$LAN_NET" "$p"; then
+            echo "LAN_SSH_FROM entry '$p' is not an address on the LAN $LAN_NET"; bad=1
+        elif [ "$p" = "$LAN_GATEWAY" ]; then
+            echo "LAN_SSH_FROM may not list the router $LAN_GATEWAY (a port forward would come from it)"; bad=1
+        fi
+    done
+    [[ "$FREEVPN_REPO" =~ ^(https://[A-Za-z0-9._/-]+|/[A-Za-z0-9._/-]+)$ ]] ||
+        { echo "FREEVPN_REPO must be an https:// URL or an absolute path"; bad=1; }
+    [[ "$FREEVPN_BRANCH" =~ ^[A-Za-z0-9._/-]*$ ]] || { echo "FREEVPN_BRANCH '$FREEVPN_BRANCH' is invalid"; bad=1; }
+    [[ "$AUTO_REBOOT_HOUR" =~ ^([0-9]|1[0-9]|2[0-3])$ ]] || { echo "AUTO_REBOOT_HOUR must be 0-23"; bad=1; }
+    case "$I2P_CONSOLE_USER" in
+        ''|*[!A-Za-z0-9_.-]*) echo "I2P_CONSOLE_USER '$I2P_CONSOLE_USER' may only contain letters, digits, . _ -"; bad=1 ;;
+    esac
+    return "$bad"
+}
+
+freevpn_valid_ifname() {
+    [[ "$1" =~ ^[A-Za-z0-9_.-]{1,15}$ ]]
+}
+
+freevpn_valid_peer_name() {
+    [[ "$1" =~ ^[A-Za-z0-9_-]{1,32}$ ]]
+}
+
+### IPv4 ARITHMETIC ###
+
+valid_ipv4() {
+    local o
+    [[ "$1" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    for o in "${BASH_REMATCH[@]:1}"; do
+        [ $((10#$o)) -le 255 ] || return 1
+    done
+}
+
+valid_prefix() {
+    [[ "$1" =~ ^[0-9]{1,2}$ ]] && [ $((10#$1)) -le 32 ]
+}
+
+valid_port() {
+    [[ "$1" =~ ^[0-9]{1,5}$ ]] && [ $((10#$1)) -ge 1 ] && [ $((10#$1)) -le 65535 ]
+}
+
+ip_to_int() {
+    local a b c d
+    IFS=. read -r a b c d <<< "$1"
+    echo $(( (10#$a << 24) | (10#$b << 16) | (10#$c << 8) | 10#$d ))
+}
+
+int_to_ip() {
+    local n=$1
+    echo "$(( (n >> 24) & 255 )).$(( (n >> 16) & 255 )).$(( (n >> 8) & 255 )).$(( n & 255 ))"
+}
+
+prefix_mask() {
+    local p=$1
+    [ "$p" -eq 0 ] && { echo 0; return; }
+    echo $(( (0xFFFFFFFF << (32 - p)) & 0xFFFFFFFF ))
+}
+
+# 192.168.1.50/24 -> 192.168.1.0/24
+cidr_network() {
+    local ip=${1%/*} p=${1#*/} m
+    [ "$p" = "$1" ] && p=32
+    m=$(prefix_mask "$p")
+    echo "$(int_to_ip $(( $(ip_to_int "$ip") & m )))/$p"
+}
+
+cidr_contains() {
+    local net=${1%/*} p=${1#*/} m
+    [ "$p" = "$1" ] && p=32
+    m=$(prefix_mask "$p")
+    [ $(( $(ip_to_int "$net") & m )) -eq $(( $(ip_to_int "$2") & m )) ]
+}
+
+cidrs_overlap() {
+    local pa=${1#*/} pb=${2#*/} p m
+    [ "$pa" = "$1" ] && pa=32
+    [ "$pb" = "$2" ] && pb=32
+    p=$(( pa < pb ? pa : pb ))
+    m=$(prefix_mask "$p")
+    [ $(( $(ip_to_int "${1%/*}") & m )) -eq $(( $(ip_to_int "${2%/*}") & m )) ]
+}
+
+### INIT SYSTEM ###
+
+# The installer records the init it configured in /etc/freevpn/init; fall back to detection.
+freevpn_init() {
+    local init=""
+    if [ -n "${FREEVPN_INIT:-}" ]; then
+        echo "$FREEVPN_INIT"
+        return
+    fi
+    if [ -r "$FREEVPN_ETC/init" ]; then
+        read -r init < "$FREEVPN_ETC/init"
+        [ -n "$init" ] && { echo "$init"; return; }
+    fi
+    freevpn_detect_init
+}
+
+freevpn_detect_init() {
+    if [ -d /run/systemd/system ]; then
+        echo systemd
+        return
+    fi
+    case "$(cat /proc/1/comm 2>/dev/null)" in
+        systemd) echo systemd ;;
+        dinit) echo dinit ;;
+        runit) echo runit ;;
+        s6-svscan) echo s6 ;;
+        openrc-init) echo openrc ;;
+        *)
+            if [ -d /run/openrc ] || command -v openrc >/dev/null 2>&1; then
+                echo openrc
+            elif command -v s6-rc >/dev/null 2>&1 && [ -d /etc/s6 ]; then
+                echo s6
+            elif command -v dinitctl >/dev/null 2>&1; then
+                echo dinit
+            elif command -v sv >/dev/null 2>&1 && [ -d /etc/runit ]; then
+                echo runit
+            else
+                echo unknown
+            fi
+            ;;
+    esac
+}
+
+freevpn_runit_svdir() {
+    local d
+    for d in /run/runit/service /var/service /etc/service; do
+        [ -d "$d" ] && { echo "$d"; return; }
+    done
+    echo /run/runit/service
+}
+
+freevpn_s6_livedir() {
+    local d
+    for d in /run/s6-rc /run/s6/rc; do
+        [ -d "$d/servicedirs" ] && { echo "$d"; return; }
+    done
+    echo /run/s6-rc
+}
+
+# freevpn_service start|stop|restart NAME
+# Powers the machine off cleanly, whatever the init system: every service is stopped (each
+# within its stop timeout), the disk is synced and unmounted, then the power goes off. Nothing
+# in RAM is written back, so it is quick. A second call while one is under way does nothing.
+freevpn_poweroff() {
+    local cmd
+    mkdir -p /run/freevpn 2>/dev/null
+    if ! mkdir /run/freevpn/poweroff 2>/dev/null; then
+        return 0
+    fi
+    sync
+    case "$(freevpn_init)" in
+        systemd) cmd="systemctl poweroff" ;;
+        openrc) cmd="openrc-shutdown --poweroff now" ;;
+        runit) cmd="runit-init 0" ;;
+        dinit) cmd="dinitctl shutdown" ;;
+        s6) cmd="s6-linux-init-shutdown -p now" ;;
+    esac
+    # shellcheck disable=SC2086
+    if [ -n "$cmd" ] && command -v ${cmd%% *} >/dev/null 2>&1 && $cmd; then
+        return 0
+    fi
+    # The init system's own command failed or is missing: its poweroff, then the kernel's
+    command -v poweroff >/dev/null 2>&1 && poweroff && return 0
+    # (kernel.sysrq limits only the keyboard; root may always use the trigger)
+    echo s > /proc/sysrq-trigger; sleep 1
+    echo u > /proc/sysrq-trigger; sleep 1
+    echo o > /proc/sysrq-trigger
+}
+
+freevpn_service() {
+    local action=$1 name=$2
+    case "$(freevpn_init)" in
+        systemd) systemctl "$action" "$name" ;;
+        openrc) rc-service "$name" "$action" ;;
+        runit)
+            local svdir
+            svdir=$(freevpn_runit_svdir)
+            SVDIR=$svdir sv "$action" "$name"
+            ;;
+        dinit) dinitctl "$action" "$name" ;;
+        s6)
+            case "$action" in
+                start) s6-rc -u change "$name" ;;
+                stop) s6-rc -d change "$name" ;;
+                restart)
+                    if [ -d "$(freevpn_s6_livedir)/servicedirs/$name" ]; then
+                        s6-svc -r "$(freevpn_s6_livedir)/servicedirs/$name"
+                    else
+                        # A oneshot: taking it down takes its dependents down too, so bring them back.
+                        s6-rc -d change "$name" && s6-rc -u change $FREEVPN_SERVICES
+                    fi
+                    ;;
+            esac
+            ;;
+        *) echo "freevpn: unknown init system" >&2; return 1 ;;
+    esac
+}
+
+freevpn_service_running() {
+    local name=$1
+    case "$(freevpn_init)" in
+        systemd) systemctl is-active --quiet "$name" ;;
+        openrc) rc-service "$name" status >/dev/null 2>&1 ;;
+        runit) SVDIR=$(freevpn_runit_svdir) sv status "$name" 2>/dev/null | grep -q '^run:' ;;
+        dinit) dinitctl status "$name" 2>/dev/null | grep -qi 'state: *started' ;;
+        s6) s6-rc -a list 2>/dev/null | grep -qx "$name" ;;
+        *) return 1 ;;
+    esac
+}
+
+freevpn_service_enabled() {
+    local name=$1
+    case "$(freevpn_init)" in
+        systemd) systemctl is-enabled --quiet "$name" 2>/dev/null ;;
+        openrc) rc-update show default 2>/dev/null | awk '{print $1}' | grep -qx "$name" ;;
+        runit) [ -e "/etc/runit/runsvdir/default/$name" ] ;;
+        dinit) [ -e "/etc/dinit.d/boot.d/$name" ] ;;
+        s6)
+            s6-rc-db contents default 2>/dev/null | grep -qx "$name" ||
+                [ -e "/etc/s6/adminsv/default/contents.d/$name" ]
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+### LOGGING (RAM only) ###
+
+freevpn_log() {
+    local comp=$1 f
+    shift
+    mkdir -p "$FREEVPN_LOG" 2>/dev/null
+    f=$FREEVPN_LOG/freevpn.log
+    if [ -f "$f" ] && [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 262144 ]; then
+        mv -f "$f" "$f.1"
+    fi
+    printf '%s %s: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$comp" "$*" >> "$f" 2>/dev/null
+    printf '%s: %s\n' "$comp" "$*" >&2
+}
+
+### RAM STATE ###
+
+# Tor's state, I2P's state and all logs live here. noswap keeps the pages out of
+# swap on kernels that support it (6.4+); older kernels get a plain tmpfs.
+freevpn_mount_ram() {
+    if ! mountpoint -q "$FREEVPN_RAM" 2>/dev/null; then
+        mkdir -p "$FREEVPN_RAM"
+        mount -t tmpfs -o "noswap,size=$RAM_SIZE,mode=0755,nosuid,nodev" freevpn "$FREEVPN_RAM" 2>/dev/null ||
+            mount -t tmpfs -o "size=$RAM_SIZE,mode=0755,nosuid,nodev" freevpn "$FREEVPN_RAM" || return 1
+    fi
+    mkdir -p "$FREEVPN_LOG"
+    chmod 0755 "$FREEVPN_LOG"
+}
+
+### FIREWALL STATE ###
+
+# Before phase 3 installs the ruleset, services run without it. Once the ruleset is
+# installed, nothing that carries client traffic may start unless the rules are loaded.
+freevpn_firewall_required() {
+    [ -f "$FREEVPN_FIREWALL" ]
+}
+
+freevpn_firewall_loaded() {
+    nft list table inet freevpn >/dev/null 2>&1
+}
+
+freevpn_firewall_load() {
+    nft -I "$FREEVPN_GEN" -f "$FREEVPN_FIREWALL"
+}
+
+freevpn_firewall_gate() {
+    freevpn_firewall_required || return 0
+    freevpn_firewall_loaded && return 0
+    freevpn_log "$1" "refusing to start: the freevpn firewall is not loaded (fail closed)"
+    return 1
+}
+
+### SYSTEM SETTINGS ###
+
+# The laptop (70-) and server (80-) settings, then the privacy overrides (90-), which win
+freevpn_apply_sysctl() {
+    local f
+    for f in /etc/sysctl.d/70-freevpn-laptop.conf /etc/sysctl.d/80-freevpn-server.conf /etc/sysctl.d/90-freevpn.conf; do
+        [ -f "$f" ] && sysctl -e -q -p "$f" >/dev/null 2>&1
+    done
+    return 0
+}
+
+# Linux-Hardening-Script (and UFW) load an iptables filter table that drops all input by
+# default. A packet must pass every table, so that would drop WireGuard and the VPN
+# clients' traffic into Tor. Accept exactly what Free-VPN's own table admits, at the top;
+# Free-VPN's table still refuses everything else. Re-applied by the watchdog.
+freevpn_iptables_compat() {
+    local r n rules=("-i $WG_IFACE")
+    command -v iptables >/dev/null 2>&1 || return 0
+    iptables -S INPUT 2>/dev/null | grep -qx -- '-P INPUT DROP' || return 0
+    # WireGuard from the building's own network only (the same networks as WG_FROM)
+    for n in $LAN_NET $WG_ALLOW_FROM; do
+        is_private_ipv4 "${n%/*}" && rules+=("-i $LAN_IFACE -s $n -p udp --dport $WG_PORT")
+    done
+    for r in "${rules[@]}"; do
+        # shellcheck disable=SC2086
+        iptables -C INPUT $r -m comment --comment free-vpn -j ACCEPT 2>/dev/null ||
+            iptables -I INPUT 1 $r -m comment --comment free-vpn -j ACCEPT 2>/dev/null
+    done
+    # Rules an earlier version added: WireGuard from anywhere and incoming I2P peers
+    for r in "-i $LAN_IFACE -p udp --dport $WG_PORT" "-i $LAN_IFACE -p tcp --dport $I2P_PORT" \
+             "-i $LAN_IFACE -p udp --dport $I2P_PORT"; do
+        # shellcheck disable=SC2086
+        while iptables -D INPUT $r -m comment --comment free-vpn -j ACCEPT 2>/dev/null; do :; done
+    done
+    return 0
+}
+
+### LOGIN STATUS ###
+
+# One cached status block (counts only, no addresses), shown at every console or SSH login by
+# /etc/profile.d/freevpn-status.sh. The watchdog refreshes it, so logging in stays instant.
+freevpn_write_status() {
+    local pct=${1:-} t peers last ago commit notes="" result
+    t=$(date +%s)
+    [ -n "$pct" ] || pct=$(tor_bootstrap_percent)
+    peers=$(wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk -v t="$t" '$2 > t - 180 { n++ } END { print n + 0 }')
+    last=$(cat "$FREEVPN_STATE/last-update" 2>/dev/null || echo 0)
+    commit=$(cut -d' ' -f1 "$FREEVPN_STATE/commit" 2>/dev/null)
+    if [ "$last" -le 0 ] 2>/dev/null; then ago=never
+    elif [ $(( t - last )) -lt 86400 ]; then ago=today
+    else ago="$(( (t - last) / 86400 )) days ago"
+    fi
+    freevpn_status_firewall_ok || notes+="  FIREWALL NOT LOADED"
+    result=$(cat "$FREEVPN_STATE/last-upgrade" 2>/dev/null)
+    case "$result" in ok|"") ;; *) notes+="  last upgrade: $result" ;; esac
+    result=$(cat "$FREEVPN_RAM/verify-result" 2>/dev/null)
+    case "$result" in *" 0 failed"*|"") ;; *) notes+="  check after boot: $result" ;; esac
+    {
+        printf 'Free-VPN  Tor %s%%  |  %s device%s connected  |  updated %s%s\n' \
+            "$pct" "$peers" "$([ "$peers" = 1 ] || echo s)" "$ago" "${commit:+ (Free-VPN $commit)}"
+        [ -n "$notes" ] && printf '          !%s\n' "$notes"
+        printf "          'upgrade' updates everything and reboots  |  'freevpn status' for details\n"
+    } > "$FREEVPN_RAM/status.new" && chmod 0644 "$FREEVPN_RAM/status.new" && mv -f "$FREEVPN_RAM/status.new" "$FREEVPN_RAM/status"
+}
+
+freevpn_status_firewall_ok() {
+    ! freevpn_firewall_required || freevpn_firewall_loaded
+}
+
+### NETWORK HELPERS ###
+
+# Waits up to $3 seconds for address $2 on interface $1.
+freevpn_wait_addr() {
+    local i
+    for ((i = 0; i < $3; i++)); do
+        ip -4 -o addr show dev "$1" 2>/dev/null | grep -q " inet $2/" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+### TOR CONTROL PORT ###
+
+# tor_control "GETINFO status/bootstrap-phase" ... prints the raw replies.
+tor_control() {
+    local cookie=$TOR_DATA_DIR/control_auth_cookie hex
+    [ -r "$cookie" ] || return 1
+    hex=$(od -An -tx1 -v "$cookie" | tr -d ' \n')
+    (
+        exec 3<>"/dev/tcp/127.0.0.1/$TOR_CONTROL_PORT" || exit 1
+        {
+            printf 'AUTHENTICATE %s\r\n' "$hex"
+            for c in "$@"; do
+                printf '%s\r\n' "$c"
+            done
+            printf 'QUIT\r\n'
+        } >&3
+        timeout 5 cat <&3
+    ) 2>/dev/null | tr -d '\r'
+}
+
+tor_bootstrap_percent() {
+    local out pct
+    out=$(tor_control "GETINFO status/bootstrap-phase") || { echo 0; return; }
+    pct=$(printf '%s\n' "$out" | sed -n 's/.*PROGRESS=\([0-9]*\).*/\1/p' | head -n1)
+    echo "${pct:-0}"
+}
+
+### RENDERING ###
+
+# Writes stdin to $1 with mode $2 only when the content changed. Returns 0 if written.
+freevpn_write_if_changed() {
+    local dest=$1 mode=$2 tmp
+    mkdir -p "$(dirname "$dest")"
+    tmp=$(mktemp "$dest.XXXXXX") || return 2
+    cat > "$tmp"
+    chmod "$mode" "$tmp"
+    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest"
+    return 0
+}
+
+freevpn_peer_files() {
+    local f
+    for f in "$FREEVPN_PEERS"/*.peer; do
+        [ -f "$f" ] && printf '%s\n' "$f"
+    done
+}
+
+# Reads a peer file into PEER_* variables without executing it.
+freevpn_read_peer() {
+    local key value
+    PEER_NAME="" PEER_ADDR="" PEER_PUBKEY="" PEER_PSK="" PEER_ADMIN=0 PEER_ENDPOINT="" PEER_CLIENT_KEY="" PEER_TORBROWSER=0
+    while IFS='=' read -r key value; do
+        case "$key" in
+            NAME) PEER_NAME=$value ;;
+            ADDR) PEER_ADDR=$value ;;
+            PUBKEY) PEER_PUBKEY=$value ;;
+            PSK) PEER_PSK=$value ;;
+            ADMIN) PEER_ADMIN=$value ;;
+            ENDPOINT) PEER_ENDPOINT=$value ;;
+            CLIENT_KEY) PEER_CLIENT_KEY=$value ;;
+            TORBROWSER) PEER_TORBROWSER=$value ;;
+        esac
+    done < "$1"
+}
+
+freevpn_nft_port_set() {
+    local p out=""
+    for p in "$@"; do
+        out+="${out:+, }$((10#$p))"
+    done
+    echo "{ $out }"
+}
+
+freevpn_server_pubkey() {
+    wg pubkey < "$FREEVPN_KEYS/server.key"
+}
+
+freevpn_client_conf() {
+    local endpoint=$WG_ENDPOINT
+    cat <<EOF
+# Free-VPN client: $PEER_NAME
+# Import into any WireGuard app, or on Linux run Free-VPN's ./client-installer
+[Interface]
+PrivateKey = $PEER_CLIENT_KEY
+Address = $PEER_ADDR/32
+DNS = $WG_ADDR
+
+[Peer]
+PublicKey = $(freevpn_server_pubkey)
+PresharedKey = $PEER_PSK
+Endpoint = $endpoint:$WG_PORT
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+EOF
+}
+
+### TOR BRIDGES ###
+
+# Prints the bridge lines in use, one per line, without the leading "Bridge".
+freevpn_bridge_lines() {
+    local key json=$FREEVPN_PT_DIR/pt_config.json
+    case "$TOR_BRIDGES" in
+        none) return 0 ;;
+        custom)
+            [ -r "$FREEVPN_ETC/tor/bridges.txt" ] || return 0
+            sed -e 's/#.*//' -e 's/^[[:space:]]*[Bb]ridge[[:space:]]\{1,\}//' -e 's/[[:space:]]*$//' \
+                "$FREEVPN_ETC/tor/bridges.txt" | grep -v '^$'
+            return 0
+            ;;
+        *) key=$TOR_BRIDGES ;;
+    esac
+    [ -r "$json" ] || return 0
+    if command -v jq >/dev/null 2>&1; then
+        jq -r --arg k "$key" '.bridges[$k][]? // empty' "$json"
+    else
+        python3 -I -c 'import json, sys; [print(l) for l in json.load(open(sys.argv[1])).get("bridges", {}).get(sys.argv[2], [])]' "$json" "$key"
+    fi
+}
+
+# Transports named by the bridge lines (a vanilla bridge line starts with an address)
+freevpn_bridge_transports() {
+    freevpn_bridge_lines | awk '$1 ~ /^[a-z_0-9]+$/ { print $1 }' | sort -u
+}
+
+freevpn_torrc_bridges() {
+    local transports lines
+    lines=$(freevpn_bridge_lines)
+    [ -n "$lines" ] || return 0
+    transports=$(freevpn_bridge_transports | paste -sd, -)
+    echo "## Bridges ($TOR_BRIDGES): the ISP sees a connection to a bridge, not to the Tor network"
+    echo "UseBridges 1"
+    [ -n "$transports" ] && echo "ClientTransportPlugin $transports exec $FREEVPN_PT_DIR/lyrebird"
+    printf '%s\n' "$lines" | sed 's/^/Bridge /'
+}
+
+# pacman 7 downloads as an unprivileged user (DownloadUser in pacman.conf, "alpm" on
+# Arch and Artix); updates need that user online too, through Tor like root
+freevpn_pacman_uids() {
+    local u uids=""
+    for u in alpm $(sed -n 's/^[[:space:]]*DownloadUser[[:space:]]*=[[:space:]]*\([^[:space:]#]*\).*/\1/p' "$FREEVPN_PACMAN_CONF" 2>/dev/null); do
+        u=$(id -u "$u" 2>/dev/null) || continue
+        case " $uids " in *" $u "*) ;; *) uids+="${uids:+ }$u" ;; esac
+    done
+    echo "$uids"
+}
+
+is_private_ipv4() {
+    valid_ipv4 "$1" || return 1
+    cidr_contains 10.0.0.0/8 "$1" || cidr_contains 172.16.0.0/12 "$1" ||
+        cidr_contains 192.168.0.0/16 "$1" || cidr_contains 100.64.0.0/10 "$1"
+}
+
+# Where WireGuard may be reached from: the LAN, plus any further private networks of the
+# building listed in WG_ALLOW_FROM. Never the internet.
+freevpn_wg_from() {
+    local e out=$LAN_NET
+    case "$WG_ALLOW_FROM" in auto|any) ;; *)
+        for e in $WG_ALLOW_FROM; do
+            is_private_ipv4 "${e%/*}" && out+=", $e"
+        done ;;
+    esac
+    echo "{ $out }"
+}
+
+# Renders every generated file from gateway.conf and the peer files.
+# Sets FREEVPN_CHANGED to a space-separated list of what changed.
+freevpn_render() {
+    local f admins="" socks="" peers_conf="" uid_tor uid_i2p ssh="" line transports="" bridges=""
+    FREEVPN_CHANGED=""
+
+    # Placeholders (no such account) until phase 2 creates the users; must differ for the nft set
+    uid_tor=${TOR_UID:-4294967293}
+    uid_i2p=${I2P_UID:-4294967294}
+    if freevpn_firewall_required; then
+        [ -n "$TOR_UID" ] || echo "freevpn: warning: no 'tor' user; the firewall will not let Tor out" >&2
+        [ -n "$I2P_UID" ] || echo "freevpn: warning: no 'i2p' user; the firewall will not let I2P out" >&2
+    fi
+
+    for f in $(freevpn_peer_files); do
+        freevpn_read_peer "$f"
+        [ "$PEER_ADMIN" = 1 ] && admins+="${admins:+, }$PEER_ADDR"
+        if [ "$PEER_ADMIN" = 1 ] || [ "$PEER_TORBROWSER" = 1 ]; then
+            socks+="${socks:+, }$PEER_ADDR"
+        fi
+        peers_conf+="
+[Peer]
+# $PEER_NAME$([ "$PEER_ADMIN" = 1 ] && echo " (admin)")
+PublicKey = $PEER_PUBKEY
+PresharedKey = $PEER_PSK
+AllowedIPs = $PEER_ADDR/32
+"
+    done
+    for f in $LAN_SSH_FROM; do
+        valid_ipv4 "$f" && ssh+="${ssh:+, }$f"
+    done
+
+    freevpn_write_if_changed "$FREEVPN_GEN/freevpn-vars.nft" 0644 <<EOF && FREEVPN_CHANGED+=" firewall"
+# Generated by freevpn from $FREEVPN_CONF. Do not edit: change gateway.conf, then run: freevpn apply
+define LAN_IF = "$LAN_IFACE"
+define LAN_NET = $LAN_NET
+define LAN_GATEWAY = $LAN_GATEWAY
+define WG_IF = "$WG_IFACE"
+define WG_NET = $(cidr_network "$WG_NET")
+define WG_ADDR = $WG_ADDR
+define WG_PORT = $WG_PORT
+define TOR_UID = $uid_tor
+define I2P_UID = $uid_i2p
+define TOR_TRANS_PORT = $TOR_TRANS_PORT
+define TOR_DNS_PORT = $TOR_DNS_PORT
+define TOR_VIRT_NET = $TOR_VIRT_NET
+define TOR_TCP_PORTS = $(freevpn_nft_port_set $TOR_TCP_PORTS)
+define BLOCK_PORT = $BLOCK_PORT
+define I2P_PORT = $I2P_PORT
+define I2P_CONSOLE_PORT = $I2P_CONSOLE_PORT
+define I2P_PROXY_PORT = $I2P_PROXY_PORT
+define I2P_SAM_PORT = $I2P_SAM_PORT
+define TOR_CLIENT_SOCKS_PORT = $TOR_CLIENT_SOCKS_PORT
+define HOST_NET_USERS = { 0, $uid_tor, $uid_i2p$(for u in $PACMAN_UIDS; do printf ', %s' "$u"; done) }
+define WG_FROM = $(freevpn_wg_from)
+EOF
+
+    transports=$(freevpn_bridge_transports | tr '\n' ' ')
+
+    {
+        echo "# Generated by freevpn from the peer files. Do not edit: use freevpn peer add|remove"
+        [ -n "$admins" ] && echo "add element inet freevpn admin_peers { $admins }"
+        [ -n "$socks" ] && echo "add element inet freevpn socks_peers { $socks }"
+        [ -n "$ssh" ] && echo "add element inet freevpn lan_ssh { $ssh }"
+        # Bridges reached by name (webtunnel, snowflake, meek) need the tor user to resolve
+        # names through the router; Snowflake (WebRTC) also needs UDP. Nothing else gets this.
+        case " $transports " in
+            *" webtunnel "*|*" snowflake "*|*" meek_lite "*)
+                for c in output egress; do
+                    echo "insert rule inet freevpn $c meta skuid \$TOR_UID oifname \$LAN_IF ip daddr \$LAN_GATEWAY meta l4proto { tcp, udp } th dport 53 accept"
+                done
+                ;;
+        esac
+        case " $transports " in
+            *" snowflake "*)
+                for c in output egress; do
+                    echo "insert rule inet freevpn $c meta skuid \$TOR_UID oifname \$LAN_IF meta l4proto udp accept"
+                done
+                ;;
+        esac
+    } | freevpn_write_if_changed "$FREEVPN_GEN/freevpn-sets.nft" 0644 && FREEVPN_CHANGED+=" firewall"
+
+    local iso="IsolateClientAddr IsolateClientProtocol"
+    [ "$TOR_ISOLATE_DEST" = 1 ] && iso+=" IsolateDestAddr IsolateDestPort"
+    freevpn_write_if_changed "$FREEVPN_GEN/torrc-site.conf" 0644 <<EOF && FREEVPN_CHANGED+=" tor"
+## Generated by freevpn from $FREEVPN_CONF. Do not edit: change gateway.conf, then run: freevpn apply
+DataDirectory $TOR_DATA_DIR
+SocksPort 127.0.0.1:$TOR_SOCKS_PORT
+ControlPort 127.0.0.1:$TOR_CONTROL_PORT
+TransPort 127.0.0.1:$TOR_TRANS_PORT $iso
+TransPort $WG_ADDR:$TOR_TRANS_PORT $iso
+DNSPort 127.0.0.1:$TOR_DNS_PORT
+DNSPort $WG_ADDR:$TOR_DNS_PORT
+VirtualAddrNetworkIPv4 $TOR_VIRT_NET
+## Tor Browser on admin and --tor-browser peers (the firewall limits who may connect).
+## Each Tor Browser site gets its own circuits through its SOCKS username.
+SocksPort $WG_ADDR:$TOR_CLIENT_SOCKS_PORT IsolateClientAddr IsolateSOCKSAuth KeepAliveIsolateSOCKSAuth
+$(freevpn_torrc_bridges)
+EOF
+
+    if [ -f "$FREEVPN_KEYS/server.key" ]; then
+        freevpn_write_if_changed "$FREEVPN_WG_DIR/$WG_IFACE.conf" 0600 <<EOF && FREEVPN_CHANGED+=" wireguard"
+# Generated by freevpn from $FREEVPN_CONF and $FREEVPN_PEERS.
+# Do not edit: change those, then run: freevpn apply
+[Interface]
+Address = $WG_ADDR/$WG_PREFIX
+ListenPort = $WG_PORT
+PrivateKey = $(cat "$FREEVPN_KEYS/server.key")
+$peers_conf
+EOF
+    fi
+
+    # The gateway's resolver is the router: every process except Tor has its DNS sent to
+    # Tor's DNSPort by the firewall; Tor itself only uses it for bridges reached by name.
+    if freevpn_firewall_required; then
+        printf '# Generated by freevpn. DNS from every program on this gateway is answered by Tor\n# (the firewall redirects it); only Tor itself may reach the router, and only for bridges.\nnameserver %s\noptions edns0\n' "$LAN_GATEWAY" |
+            freevpn_write_if_changed "$FREEVPN_RESOLV" 0644
+    fi
+
+    if [ -n "$LAN_IFACE" ] && [ -n "$LAN_UUID" ]; then
+        freevpn_write_if_changed "$FREEVPN_NM_DIR/freevpn-lan.nmconnection" 0600 <<EOF && FREEVPN_CHANGED+=" network"
+# Generated by freevpn from $FREEVPN_CONF. Do not edit: change gateway.conf, then run: freevpn apply
+[connection]
+id=freevpn-lan
+uuid=$LAN_UUID
+type=ethernet
+interface-name=$LAN_IFACE
+autoconnect=true
+autoconnect-priority=100
+autoconnect-retries=0
+
+[ethernet]
+cloned-mac-address=permanent
+wake-on-lan=64
+
+[ipv4]
+method=manual
+address1=$LAN_IP/$LAN_PREFIX,$LAN_GATEWAY
+ignore-auto-dns=true
+may-fail=false
+
+[ipv6]
+method=disabled
+EOF
+    fi
+
+    # TLP's laptop profile switches Wake-on-LAN off and powers network devices down
+    if [ -d "$FREEVPN_TLP_DIR" ] && [ -n "$LAN_IFACE" ]; then
+        local dev usb="" pci=""
+        dev=$(readlink -f "/sys/class/net/$LAN_IFACE/device" 2>/dev/null)
+        case "$dev" in
+            */usb*)
+                local d=$dev
+                while [ -n "$d" ] && [ "$d" != / ] && [ ! -f "$d/idVendor" ]; do d=${d%/*}; done
+                [ -f "$d/idVendor" ] && usb="$(cat "$d/idVendor"):$(cat "$d/idProduct")"
+                ;;
+            */pci*) pci=${dev##*/} ;;
+        esac
+        {
+            echo "# Generated by freevpn: keep the gateway's Ethernet awake and Wake-on-LAN on"
+            echo "WOL_DISABLE=N"
+            [ -n "$pci" ] && echo "RUNTIME_PM_DENYLIST=\"$pci\""
+            [ -n "$usb" ] && echo "USB_DENYLIST=\"$usb\""
+        } | freevpn_write_if_changed "$FREEVPN_TLP_DIR/90-freevpn.conf" 0644 && FREEVPN_CHANGED+=" tlp"
+    fi
+    return 0
+}

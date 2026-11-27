@@ -1,0 +1,71 @@
+#!/usr/sbin/nft -f
+# Free-VPN client kill switch. Load it with:  freevpn-client on
+# (which runs: nft -I /etc/freevpn-client/generated -f /etc/freevpn-client/killswitch.nft)
+#
+# While this table is loaded the computer can only send:
+#   - anything into the WireGuard tunnel to the gateway (the gateway decides what leaves)
+#   - the tunnel's own encrypted packets to the gateway
+#   - DHCP on the physical link, and the LAN ranges in ALLOW_LAN
+# Every DNS query, whichever resolver is configured (router, ISP, 1.1.1.1), is sent
+# through the tunnel to the gateway, where Tor answers it. If the tunnel is down,
+# nothing gets out: no traffic and no DNS. IPv6 is refused entirely.
+#
+# The decision is made in the postrouting hook, the only place that sees the interface
+# a packet really leaves on (the output hook still reports the original interface for
+# the redirected DNS queries). The output hook refuses obvious leaks early, so programs
+# fail at once instead of hanging.
+
+include "freevpn-client-vars.nft"
+
+table inet freevpn_client
+delete table inet freevpn_client
+
+table inet freevpn_client {
+	set lan_allow {
+		type ipv4_addr
+		flags interval
+		comment "LAN ranges reachable outside the tunnel (ALLOW_LAN)"
+	}
+
+	counter blocked {
+		comment "packets that would have left outside the tunnel"
+	}
+
+	chain dns_into_tunnel {
+		type nat hook output priority -100; policy accept;
+		ip daddr != 127.0.0.0/8 udp dport 53 dnat ip to $GW_WG_ADDR
+	}
+
+	# A query first addressed to the router got the LAN source address; WireGuard only
+	# accepts the tunnel address, so give redirected packets that source.
+	chain tunnel_source {
+		type nat hook postrouting priority srcnat; policy accept;
+		oifname $CLIENT_IF ip saddr != $CLIENT_ADDR snat ip to $CLIENT_ADDR
+	}
+
+	chain early_refuse {
+		type filter hook output priority filter; policy accept;
+		oifname "lo" accept
+		oifname $CLIENT_IF accept
+		# Redirected DNS: judged in postrouting, once its real interface is known
+		ip daddr $GW_WG_ADDR udp dport 53 accept
+		ip daddr $GW_ENDPOINT_IP udp dport $GW_PORT accept
+		udp sport 68 udp dport 67 accept
+		ip daddr @lan_allow accept
+		meta nfproto ipv6 counter name blocked reject with icmpv6 admin-prohibited
+		meta l4proto tcp counter name blocked reject with tcp reset
+		counter name blocked reject with icmpx admin-prohibited
+	}
+
+	chain leave {
+		type filter hook postrouting priority filter; policy drop;
+		oifname "lo" accept
+		oifname $CLIENT_IF accept
+		ip daddr $GW_ENDPOINT_IP udp dport $GW_PORT accept
+		udp sport 68 udp dport 67 accept
+		ip daddr @lan_allow accept
+		counter name blocked
+	}
+}
+
+include "freevpn-client-sets.nft"

@@ -1,0 +1,300 @@
+#!/bin/bash
+# Phase 3: the firewall and the hardening around it. Client traffic goes into Tor (web and
+# DNS) or I2P, everything else is refused, the gateway's own traffic cannot bypass Tor,
+# IPv6 is off, nothing is forwarded, the kernel is locked down, nothing is swapped or
+# logged to disk. Sourced by the installer; needs lib and common.
+
+coexist_with_ufw() {
+    command -v ufw >/dev/null 2>&1 || return 0
+    ufw status 2>/dev/null | grep -q "Status: active" || return 0
+    # UFW's default-deny input would drop WireGuard and the traffic redirected into Tor, so
+    # open exactly what the gateway's own table allows.
+    info "UFW is active: allowing the VPN, WireGuard and I2P ports in UFW too"
+    ufw allow in on "$WG_IFACE" comment "freevpn VPN clients" >/dev/null
+    ufw allow in on "$LAN_IFACE" to any port "$WG_PORT" proto udp comment "freevpn WireGuard" >/dev/null
+    ufw allow in on "$LAN_IFACE" to any port "$I2P_PORT" comment "freevpn I2P" >/dev/null
+}
+
+# Swap on disk would let the kernel write Java's (I2P's) memory to the SSD
+retire_disk_swap() {
+    local dev disk=()
+    while read -r dev; do disk+=("$dev"); done < <(awk 'NR > 1 && $1 !~ /zram/ { print $1 }' /proc/swaps)
+    [ "${#disk[@]}" -gt 0 ] || return 0
+    echo "Swap on disk is active: ${disk[*]}"
+    ask_yes_no "Turn it off for good (zram, compressed swap in RAM, replaces it)?" y || {
+        warn "swap on disk stays on: memory can still be written to the SSD"
+        return 0
+    }
+    for dev in "${disk[@]}"; do swapoff "$dev" && info "swapoff $dev"; done
+    if grep -qE '^[^#].*[[:space:]]swap[[:space:]]' /etc/fstab; then
+        cp -a /etc/fstab /etc/fstab.freevpn-backup
+        sed -i -E 's/^([^#].*[[:space:]]swap[[:space:]].*)$/# disabled by freevpn: \1/' /etc/fstab
+        info "swap lines in /etc/fstab commented out (backup: /etc/fstab.freevpn-backup)"
+    fi
+    if [ "$INIT_SYSTEM" = systemd ]; then
+        systemctl daemon-reload
+        # Swap partitions found by GPT auto-discovery, not listed in fstab
+        systemctl list-units --type=swap --all --plain --no-legend 2>/dev/null | awk '$1 !~ /zram/ { print $1 }' |
+            while read -r unit; do systemctl mask --quiet "$unit" && info "masked $unit"; done
+    fi
+}
+
+harden_ssh() {
+    command -v sshd >/dev/null 2>&1 || return 0
+    # Only an Ed25519 host key: the RSA and ECDSA ones are deleted, and no boot recreates them
+    # on disk (/etc is in RAM while the server runs)
+    [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+    rm -f /etc/ssh/ssh_host_rsa_key /etc/ssh/ssh_host_rsa_key.pub /etc/ssh/ssh_host_ecdsa_key \
+          /etc/ssh/ssh_host_ecdsa_key.pub /etc/ssh/ssh_host_dsa_key /etc/ssh/ssh_host_dsa_key.pub
+    if ! sshd -t 2>/dev/null; then
+        warn "sshd rejects its configuration with the freevpn drop-in; check: sshd -t"
+        return 0
+    fi
+    if ! find /root /home -maxdepth 3 -path '*/.ssh/authorized_keys' -size +0 2>/dev/null | grep -q .; then
+        warn "SSH now accepts keys only, and no authorized_keys file exists: add a key before you need SSH"
+    fi
+    freevpn_service_running sshd && freevpn_service restart sshd >/dev/null 2>&1
+    if find /root /home -maxdepth 3 -path '*/.ssh/authorized_keys' -size +0 2>/dev/null | xargs -r grep -hqE '^[^#]*ssh-(rsa|dss)|ecdsa-sha2' 2>/dev/null; then
+        warn "an authorized_keys file holds RSA or ECDSA keys, which SSH now refuses: make Ed25519 keys (ssh-keygen -t ed25519)"
+    fi
+    info "SSH takes Ed25519 keys only, with quantum-resistant key exchange (and only admin VPN peers can reach it)"
+}
+
+### KERNEL COMMAND LINE (Free-VPN's GRUB settings and kernel hardening) ###
+
+GRUB_DIR=${GRUB_DIR:-/etc/default}
+BT_MODULES=bluetooth,btusb,btintel,btrtl,btbcm,btmtk,btqca,hci_uart,bnep,rfcomm,hidp
+# Sound and video capture: every microphone and camera driver needs one of these
+MIC_CAMERA_MODULES=soundcore,snd,videodev,uvcvideo
+
+# DKMS or other out-of-tree modules are unsigned and would stop loading under lockdown
+has_unsigned_modules() {
+    find /var/lib/dkms -mindepth 1 -maxdepth 1 -type d 2>/dev/null | grep -q . && return 0
+    grep -qs O /sys/module/*/taint
+}
+
+freevpn_kernel_params() {
+    # module_blacklist: no Bluetooth, microphone or camera, even from the initramfs. init_on_alloc/free: freed memory
+    # (client state, keys) is zeroed. iommu strict: devices cannot read memory by DMA.
+    local p="iommu.strict=1 module_blacklist=$BT_MODULES,$MIC_CAMERA_MODULES init_on_alloc=1 init_on_free=1 slab_nomerge"
+    p+=" randomize_kstack_offset=on vsyscall=none debugfs=off hibernate=no"
+    has_unsigned_modules || p+=" lockdown=integrity"
+    echo "$p"
+}
+
+# Boot parameters this machine needs (disk encryption, LVM/RAID, btrfs subvolume, resume),
+# taken from the current /etc/default/grub before Free-VPN's replaces it
+grub_machine_params() {
+    local cmd t out=""
+    cmd=$( . "$1" >/dev/null 2>&1; printf '%s %s' "${GRUB_CMDLINE_LINUX:-}" "${GRUB_CMDLINE_LINUX_DEFAULT:-}" )
+    for t in $cmd; do
+        case "$t" in
+            cryptdevice=*|cryptkey=*|crypto=*|rd.luks.*|luks.*|rd.lvm.*|rd.md.*|rd.auto=*|root=*|rootflags=*|rootfstype=*|resume=*|resume_offset=*|zfs=*|rd.zfs.*)
+                case " $out " in *" $t "*) ;; *) out+=" $t" ;; esac ;;
+        esac
+    done
+    echo "${out# }"
+}
+
+# Writes grub.local (sourced by Free-VPN's /etc/default/grub) with those parameters. rootflags
+# are merged into its rootflags=noatime,lazytime instead of being added twice (the last one
+# would win).
+write_grub_local() {
+    local t rest="" flags="" f
+    for t in $1; do
+        case "$t" in
+            rootflags=*)
+                for f in $(printf '%s' "${t#rootflags=}" | tr ',' ' '); do
+                    case ",$flags,noatime,lazytime," in *",$f,"*) ;; *) flags+="${flags:+,}$f" ;; esac
+                done ;;
+            *) rest+=" $t" ;;
+        esac
+    done
+    {
+        echo "# Machine-specific boot parameters, carried over by Free-VPN from the previous /etc/default/grub"
+        [ -n "$rest" ] && echo "GRUB_CMDLINE_LINUX=\"\$GRUB_CMDLINE_LINUX$rest\""
+        [ -n "$flags" ] && echo "GRUB_CMDLINE_LINUX_DEFAULT=\"\$(printf '%s' \"\$GRUB_CMDLINE_LINUX_DEFAULT\" | sed 's/rootflags=noatime,lazytime/rootflags=noatime,lazytime,$flags/')\""
+    } > "$GRUB_DIR/grub.local"
+    chmod 0644 "$GRUB_DIR/grub.local"
+}
+
+write_grub_freevpn() {
+    cat > "$GRUB_DIR/grub.freevpn" <<EOF
+# Generated by Free-VPN installer (phase 3): kernel hardening on top of the command line above.
+# iommu=pt (no DMA translation) becomes strict DMA protection.
+GRUB_CMDLINE_LINUX="\$(printf '%s' "\$GRUB_CMDLINE_LINUX" | sed 's/iommu=pt/iommu.passthrough=0/') $(freevpn_kernel_params)"
+# A two-second menu, so a kernel option that fails on this machine can be undone at the keyboard
+GRUB_TIMEOUT=2
+EOF
+    chmod 0644 "$GRUB_DIR/grub.freevpn"
+}
+
+apply_kernel_params() {
+    local tokens
+    if ! { command -v grub-mkconfig >/dev/null 2>&1 && [ -f /boot/grub/grub.cfg ]; }; then
+        warn "no GRUB here: add to your boot loader's kernel command line: $(freevpn_kernel_params)"
+        return 0
+    fi
+    ask_yes_no "Install Free-VPN's GRUB settings and kernel hardening (backups are kept)?" y || return 0
+    [ -f "$GRUB_DIR/grub.freevpn-backup" ] || cp -a "$GRUB_DIR/grub" "$GRUB_DIR/grub.freevpn-backup" 2>/dev/null
+    if [ ! -f "$GRUB_DIR/grub.local" ]; then
+        tokens=$(grub_machine_params "$GRUB_DIR/grub")
+        if [ -n "$tokens" ]; then
+            write_grub_local "$tokens"
+            info "kept this machine's boot parameters in $GRUB_DIR/grub.local: $tokens"
+        fi
+    fi
+    install_freevpn_package freevpn-root-grub
+    check_freevpn_install
+    write_grub_freevpn
+    if grub-mkconfig -o /boot/grub/grub.cfg.freevpn-new >/dev/null 2>&1 && grub-script-check /boot/grub/grub.cfg.freevpn-new; then
+        [ -f /boot/grub/grub.cfg.freevpn-backup ] || cp -a /boot/grub/grub.cfg /boot/grub/grub.cfg.freevpn-backup
+        mv -f /boot/grub/grub.cfg.freevpn-new /boot/grub/grub.cfg
+        info "GRUB updated (Free-VPN's settings and kernel hardening); it takes effect at the next boot"
+    else
+        rm -f /boot/grub/grub.cfg.freevpn-new
+        cp -a "$GRUB_DIR/grub.freevpn-backup" "$GRUB_DIR/grub"
+        warn "grub-mkconfig failed with the new settings; the previous /etc/default/grub and grub.cfg are back"
+        return 1
+    fi
+    has_unsigned_modules && info "kernel lockdown left off: this machine uses unsigned (DKMS) modules"
+    return 0
+}
+
+### LINUX-HARDENING-SCRIPT ###
+
+LHS_REPO=https://github.com/Michael-Sebero/Linux-Hardening-Script
+# The original's version that the native edition (freevpn-root-hardening) is based on
+LHS_NATIVE_BASE=a666ac6
+
+# Prints, one per line, why a Linux-Hardening-Script is too harsh for this VPN server;
+# prints nothing when it can run as it is.
+lhs_harsh_reasons() {
+    local f=$1 main services
+    main=$(sed -n '/^main() {/,/^}/p' "$f")
+    services=$(sed -n '/^do_services() {/,/^}/p' "$f")
+    if grep -qx '[[:space:]]*do_firewall' <<< "$main" && grep -q ':INPUT DROP' "$f"; then
+        echo "its iptables firewall drops all input, WireGuard and every VPN client included"
+    fi
+    if grep -q 'enable_service' <<< "$services" && grep -Eq 'syslog-ng|rsyslog|auditd' <<< "$services"; then
+        echo "it enables a syslog daemon or auditd, which write logs to the disk"
+    fi
+    if grep -qx 'LogLevel VERBOSE' "$f"; then
+        echo "SSH would log every key fingerprint and client address (LogLevel VERBOSE)"
+    fi
+    return 0
+}
+
+run_native_hardening() {
+    local why=$1
+    install_freevpn_package freevpn-root-hardening
+    check_freevpn_install
+    bold "Running Linux-Hardening-Script, Free-VPN edition (based on $LHS_NATIVE_BASE)..."
+    /usr/local/bin/hardening-script || warn "the hardening script reported failures (above); Free-VPN's own checks follow"
+    echo "Free-VPN edition, based on $LHS_NATIVE_BASE ($why)" > "$FREEVPN_STATE/hardening-script.version"
+}
+
+# Pulls the original and runs it if it suits a VPN server. If it is too harsh
+# (or cannot be downloaded), runs Free-VPN's native edition, which is based on the original.
+hardening_script_run() {
+    local tmp attempt ok=false rev reasons
+    install -d -m 0755 "$FREEVPN_STATE"
+    careful_install git
+    tmp=$(mktemp -d)
+    for attempt in $(seq 1 5); do
+        echo "Cloning Linux-Hardening-Script (attempt $attempt/5)..." >&2
+        rm -rf "$tmp/lhs"
+        if GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 "$LHS_REPO" "$tmp/lhs"; then ok=true; break; fi
+        [ "$attempt" -lt 5 ] && sleep 5
+    done
+    if [ "$ok" != true ] || [ ! -f "$tmp/lhs/hardening-script" ]; then
+        rm -rf "$tmp"
+        warn "could not download Linux-Hardening-Script; using Free-VPN's edition of it"
+        run_native_hardening "the original could not be downloaded"
+        freevpn_iptables_compat
+        return 0
+    fi
+    rev=$(git -C "$tmp/lhs" rev-parse --short HEAD)
+    reasons=$(lhs_harsh_reasons "$tmp/lhs/hardening-script")
+    if [ -n "$reasons" ]; then
+        info "Linux-Hardening-Script $rev is too harsh for this VPN server:"
+        printf '%s\n' "$reasons" | sed 's/^/    - /'
+        info "running Free-VPN's edition instead: the same steps, without those"
+        [ "$rev" != "$LHS_NATIVE_BASE" ] &&
+            info "note: the original has changed since the edition was made ($LHS_NATIVE_BASE -> $rev); compare them when updating Free-VPN"
+        rm -rf "$tmp"
+        run_native_hardening "the original $rev was too harsh"
+    else
+        if ! replace_file "$tmp/lhs/hardening-script" /usr/local/bin/hardening-script 755; then
+            rm -rf "$tmp"
+            warn "could not install the original; using Free-VPN's edition"
+            run_native_hardening "the original could not be installed"
+            freevpn_iptables_compat
+            return 0
+        fi
+        rm -rf "$tmp"
+        bold "Running Linux-Hardening-Script ($rev, the original: it suits a VPN server)..."
+        /usr/local/bin/hardening-script || warn "Linux-Hardening-Script reported failures (above); Free-VPN's own checks follow"
+        echo "original $rev" > "$FREEVPN_STATE/hardening-script.version"
+    fi
+    # Harmless when nothing drops input; needed for UFW, and if something re-runs the original
+    freevpn_iptables_compat
+}
+
+disk_encryption_advice() {
+    local src
+    src=$(findmnt -no SOURCE /)
+    if lsblk -nrso TYPE "${src%%\[*}" 2>/dev/null | grep -qx crypt; then
+        info "the root filesystem is encrypted (LUKS)"
+    else
+        warn "the root filesystem is NOT encrypted: whoever takes the laptop can read the gateway's keys and the list of its users"
+        info "reinstall on LUKS with TPM2 auto-unlock (systemd-cryptenroll or clevis) so it still boots unattended"
+    fi
+}
+
+# The whole server runs from RAM from the next boot on (not now: the install must reach the
+# disk). The services enabled in phase 4 start it first at every boot.
+ram_overlay_next_boot() {
+    install -d -m 0755 "$FREEVPN_STATE"
+    info "from the next boot the server runs from RAM: /etc /usr /opt /var /home /root are RAM overlays,"
+    info "  /tmp /var/tmp /var/cache tmpfs. Kept on disk: keys, peers, network settings, upgrade state,"
+    info "  ~/.ssh and /srv (I2PSnark downloads). Anything else changed while it runs is gone at the reboot."
+}
+
+phase3() {
+    bold "=== Phase 3: firewall, leak blocking, kill switch and hardening ==="
+    freevpn_load
+    [ -f "$FREEVPN_KEYS/server.key" ] || die "run phase 2 first"
+
+    install_freevpn_package freevpn-root-firewall
+    install_freevpn_package freevpn-root-overlay
+    check_freevpn_install
+
+    ram_overlay_next_boot
+
+    # Any other ruleset loader would flush or bypass the gateway's table
+    # (iptables services stay: they only restore their own iptables tables, which Free-VPN
+    # coexists with; nftables.service would flush every table, Free-VPN's included)
+    retire_service nftables
+    retire_service systemd-resolved
+
+    sysctl -q -p /etc/sysctl.d/90-freevpn.conf >/dev/null 2>&1
+    freevpn apply || die "freevpn apply failed"
+    # Load the rules through the service body itself (also what the boot does)
+    /usr/local/lib/freevpn/svc firewall start || die "the firewall did not load; nothing else was changed"
+    info "firewall loaded (two checks on every outgoing packet), kernel hardened"
+    coexist_with_ufw
+    apply_kernel_params || warn "kernel hardening was not installed in the boot loader"
+    hardening_script_run
+    retire_disk_swap
+    harden_ssh
+    disk_encryption_advice
+
+    # The rules apply to the running services at once; from now on they refuse to start without them
+    for s in freevpn-firewall freevpn-wireguard freevpn-tor; do
+        freevpn_service_running "$s" || start_service "$s" || warn "$s did not start"
+    done
+    if [ "$I2P_ENABLED" = 1 ]; then
+        freevpn_service_running freevpn-i2p || start_service freevpn-i2p || warn "freevpn-i2p did not start"
+    fi
+}

@@ -1,0 +1,190 @@
+#!/bin/bash
+# Free-VPN software that does not come from pacman, installed and updated from
+# signed upstream releases. Sourced by the installer (phase 2) and by "upgrade".
+#
+#   freevpn_install_i2p VERSION       build Java I2P from its signed source into /opt/i2p
+#   freevpn_install_pt [VERSION]      lyrebird (obfs4, webtunnel, meek, snowflake) and the
+#                                    built-in bridge list from the signed tor-expert-bundle
+#   freevpn_latest_i2p / freevpn_latest_tor_browser   newest upstream version numbers
+#
+# Needs common. Downloads go through Tor once the gateway's firewall is loaded.
+
+# Release signing keys the I2P project publishes (zzz, idk)
+I2P_SIGNING_KEYS=(2D3D2D03910C6504C1210C65EE60C0C8EE7256A8 70D2060738BEF80523ACAFF7D75C03B39B5E14E1)
+# Tor Browser Developers signing key (also signs the tor-expert-bundle)
+TOR_BROWSER_SIGNING_KEY=EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+
+# Full system upgrade. The keyring goes first: a machine that sat for weeks may not know a
+# new packager's key yet, and the upgrade would refuse their packages. (Arch's documented
+# fix; the -Su right after keeps it from being a partial upgrade.)
+freevpn_system_upgrade() {
+    local k keys=()
+    for k in archlinux-keyring artix-keyring; do
+        pacman -Qq "$k" &>/dev/null && keys+=("$k")
+    done
+    # Tor circuits can stall for a few seconds; pacman would otherwise give up on the download
+    if [ "${#keys[@]}" -gt 0 ]; then
+        pacman -Sy --needed --noconfirm --disable-download-timeout "${keys[@]}" &&
+            pacman -Su --noconfirm --disable-download-timeout
+    else
+        pacman -Syu --noconfirm --disable-download-timeout
+    fi
+}
+
+freevpn_pkg() {
+    local p missing=()
+    for p in "$@"; do pacman -Qq "$p" &>/dev/null || missing+=("$p"); done
+    [ "${#missing[@]}" -eq 0 ] && return 0
+    pacman -S --noconfirm --needed "${missing[@]}"
+}
+
+# freevpn_verify_sig FILE SIG KEYS-ASC FINGERPRINT...: true if a listed key made a valid signature
+freevpn_verify_sig() {
+    local file=$1 sig=$2 keys=$3 gpgdir fpr out
+    shift 3
+    gpgdir=$(mktemp -d) || return 1
+    gpg --homedir "$gpgdir" --batch --quiet --import "$keys" 2>/dev/null
+    out=$(gpg --homedir "$gpgdir" --batch --status-fd 1 --verify "$sig" "$file" 2>/dev/null)
+    rm -rf "$gpgdir"
+    for fpr in "$@"; do
+        grep -q "^\[GNUPG:\] VALIDSIG .*$fpr" <<< "$out" && return 0
+    done
+    return 1
+}
+
+freevpn_latest_i2p() {
+    curl -fsSL --max-time 120 https://geti2p.net/en/download 2>/dev/null |
+        grep -oE 'i2p(source|install)_[0-9]+\.[0-9]+\.[0-9]+' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' |
+        sort -uV | tail -n1
+}
+
+freevpn_latest_tor_browser() {
+    curl -fsSL --max-time 120 https://aus1.torproject.org/torbrowser/update_3/release/downloads.json 2>/dev/null |
+        grep -oE '"version" *: *"[0-9.]+"' | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1
+}
+
+freevpn_i2p_version() {
+    if [ -f "$I2P_HOME/.freevpn-version" ]; then
+        cat "$I2P_HOME/.freevpn-version"
+    elif pacman -Qq i2p &>/dev/null && [ -f "$I2P_HOME/lib/router.jar" ]; then
+        pacman -Q i2p | awk '{print $2}' | sed 's/-[0-9]*$//'
+    fi
+}
+
+# Builds Java I2P from the signed upstream source, the same way the AUR package does
+# (ant preppkg-linux-only), as a throwaway unprivileged user, into a read-only /opt/i2p.
+freevpn_install_i2p() {
+    local ver=$1 have tmp src added=() p builder=freevpn-build
+    have=$(freevpn_i2p_version)
+    if [ -n "$have" ] && [ "$have" = "$ver" ] && [ -f "$I2P_HOME/lib/router.jar" ]; then
+        echo "I2P $have is already installed in $I2P_HOME"
+        return 0
+    fi
+    if pacman -Qq i2p &>/dev/null; then
+        echo "using the I2P package already installed ($have); update it with your AUR helper"
+        return 0
+    fi
+
+    echo "Building I2P $ver from signed source (takes a few minutes)..."
+    for p in jdk-openjdk apache-ant gnupg bzip2; do
+        pacman -Qq "$p" &>/dev/null || added+=("$p")
+    done
+    freevpn_pkg jdk-openjdk apache-ant gnupg bzip2 || return 1
+
+    # On disk, not in RAM: the source, the build and ant's files take several hundred MB, a few
+    # times a year. Deleted when done (and a build an outage cut short, the next time).
+    install -d -m 0755 "$FREEVPN_STATE/build"
+    rm -rf "$FREEVPN_STATE"/build/i2p.*
+    tmp=$(mktemp -d "$FREEVPN_STATE/build/i2p.XXXXXX") || return 1
+    if ! ( cd "$tmp" &&
+        curl -fL --retry 5 -o "i2psource_$ver.tar.bz2" "https://files.i2p.net/$ver/i2psource_$ver.tar.bz2" &&
+        curl -fL --retry 5 -o "i2psource_$ver.tar.bz2.sig" "https://files.i2p.net/$ver/i2psource_$ver.tar.bz2.sig" &&
+        curl -fsSL --retry 5 https://geti2p.net/_static/zzz.key.asc https://geti2p.net/_static/idk.key.asc > keys.asc ); then
+        rm -rf "$tmp"
+        echo "could not download the I2P $ver source" >&2
+        return 1
+    fi
+    if ! freevpn_verify_sig "$tmp/i2psource_$ver.tar.bz2" "$tmp/i2psource_$ver.tar.bz2.sig" "$tmp/keys.asc" "${I2P_SIGNING_KEYS[@]}"; then
+        rm -rf "$tmp"
+        echo "the I2P source signature is NOT valid; nothing was installed" >&2
+        return 1
+    fi
+    echo "signature verified"
+
+    tar -xjf "$tmp/i2psource_$ver.tar.bz2" -C "$tmp"
+    src=$tmp/i2p-$ver
+    [ -d "$src" ] || { rm -rf "$tmp"; echo "unexpected source layout" >&2; return 1; }
+    id "$builder" &>/dev/null || useradd -r -M -d "$tmp" -s /usr/bin/nologin "$builder"
+    chown -R "$builder:" "$tmp"
+    if ! (cd "$src" && runuser -u "$builder" -- env HOME="$tmp" LG2=en JAVA_HOME=/usr/lib/jvm/default \
+            ant -Dfile.encoding=UTF-8 -Djavac.compilerargs=-Xlint:-options \
+                -Dbuild.reproducible=true -Djavac.release=17 preppkg-linux-only); then
+        userdel "$builder" 2>/dev/null
+        rm -rf "$tmp"
+        echo "the I2P build failed" >&2
+        return 1
+    fi
+    userdel "$builder" 2>/dev/null
+
+    rm -rf "$I2P_HOME.new"
+    cp -r "$src/pkg-temp" "$I2P_HOME.new"
+    rm -rf "$I2P_HOME.new"/{osid,postinstall.sh,runplain.sh,INSTALL-headless.txt,i2prouter} "$I2P_HOME.new"/lib/wrapper*
+    sed -i "s:%INSTALL_PATH:$I2P_HOME:g" "$I2P_HOME.new/eepget" 2>/dev/null
+    chown -R root:root "$I2P_HOME.new"
+    find "$I2P_HOME.new" -type d -exec chmod 0755 {} +
+    find "$I2P_HOME.new" -type f -exec chmod 0644 {} +
+    chmod 0755 "$I2P_HOME.new/eepget" 2>/dev/null
+    echo "$ver" > "$I2P_HOME.new/.freevpn-version"
+    [ -d "$I2P_HOME" ] && mv "$I2P_HOME" "$I2P_HOME.old"
+    mv "$I2P_HOME.new" "$I2P_HOME"
+    rm -rf "$I2P_HOME.old" "$tmp"
+    echo "I2P $ver installed in $I2P_HOME"
+    if [ "${#added[@]}" -gt 0 ]; then
+        pacman -Rns --noconfirm "${added[@]}" >/dev/null 2>&1 || echo "kept the build tools (${added[*]})"
+    fi
+}
+
+# lyrebird and pt_config.json from the signed tor-expert-bundle (the Tor Project's own build,
+# the same binary Tor Browser uses). Only those two files are kept; Arch's tor runs Tor.
+freevpn_install_pt() {
+    local ver=${1:-} arch tmp base url have
+    case "$(uname -m)" in
+        x86_64) arch=x86_64 ;;
+        aarch64) arch=aarch64 ;;
+        *) echo "no tor-expert-bundle for $(uname -m)" >&2; return 1 ;;
+    esac
+    [ -n "$ver" ] || ver=$(freevpn_latest_tor_browser)
+    [ -n "$ver" ] || { echo "could not find the current Tor Browser release number" >&2; return 1; }
+    have=$(cat "$FREEVPN_PT_DIR/.freevpn-version" 2>/dev/null)
+    if [ "$have" = "$ver" ] && [ -x "$FREEVPN_PT_DIR/lyrebird" ]; then
+        echo "pluggable transports $have are already installed"
+        return 0
+    fi
+    freevpn_pkg gnupg || return 1
+    # /var/tmp is in RAM (the overlay); the bundle is a few tens of MB
+    tmp=$(mktemp -d /var/tmp/freevpn-pt.XXXXXX) || return 1
+    base=tor-expert-bundle-linux-$arch-$ver.tar.gz
+    url=https://dist.torproject.org/torbrowser/$ver/$base
+    if ! ( cd "$tmp" &&
+        curl -fL --retry 5 -o "$base" "$url" &&
+        curl -fL --retry 5 -o "$base.asc" "$url.asc" &&
+        curl -fsSL --retry 5 "https://keys.openpgp.org/vks/v1/by-fingerprint/$TOR_BROWSER_SIGNING_KEY" > keys.asc ); then
+        rm -rf "$tmp"
+        echo "could not download $base" >&2
+        return 1
+    fi
+    if ! freevpn_verify_sig "$tmp/$base" "$tmp/$base.asc" "$tmp/keys.asc" "$TOR_BROWSER_SIGNING_KEY"; then
+        rm -rf "$tmp"
+        echo "the tor-expert-bundle signature is NOT valid; nothing was installed" >&2
+        return 1
+    fi
+    tar -xzf "$tmp/$base" -C "$tmp" tor/pluggable_transports/lyrebird tor/pluggable_transports/pt_config.json || {
+        rm -rf "$tmp"; echo "unexpected tor-expert-bundle layout" >&2; return 1; }
+    install -d -m 0755 "$FREEVPN_PT_DIR"
+    install -m 0755 "$tmp/tor/pluggable_transports/lyrebird" "$FREEVPN_PT_DIR/lyrebird.new"
+    install -m 0644 "$tmp/tor/pluggable_transports/pt_config.json" "$FREEVPN_PT_DIR/pt_config.json"
+    mv -f "$FREEVPN_PT_DIR/lyrebird.new" "$FREEVPN_PT_DIR/lyrebird"
+    echo "$ver" > "$FREEVPN_PT_DIR/.freevpn-version"
+    rm -rf "$tmp"
+    echo "pluggable transports from tor-expert-bundle $ver installed in $FREEVPN_PT_DIR (signature verified)"
+}

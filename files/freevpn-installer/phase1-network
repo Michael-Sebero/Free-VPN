@@ -1,0 +1,359 @@
+#!/bin/bash
+# Phase 1: Ethernet with a static address, automatic network start, and a laptop that
+# stays awake (lid closed, no suspend) and ideally powers on by itself.
+# Sourced by the installer; needs lib and common.
+
+ethernet_interfaces() {
+    local d n
+    for d in /sys/class/net/*; do
+        n=${d##*/}
+        [ "$n" = lo ] && continue
+        [ -e "$d/device" ] || continue                                 # virtual
+        [ -d "$d/wireless" ] || [ -e "$d/phy80211" ] && continue        # Wi-Fi
+        [ "$(cat "$d/type" 2>/dev/null)" = 1 ] || continue              # not Ethernet
+        echo "$n"
+    done
+}
+
+current_ipv4() {
+    ip -4 -o addr show dev "$1" scope global 2>/dev/null | awk '{print $4}' | head -n1
+}
+
+current_gateway() {
+    ip -4 route show default dev "$1" 2>/dev/null | awk '{print $3}' | head -n1
+}
+
+write_gateway_conf() {
+    install -d -m 0755 "$FREEVPN_ETC"
+    cat > "$FREEVPN_CONF" <<EOF
+# Free-VPN settings. After editing, run: freevpn apply
+# (running the installer again offers to ask the questions again)
+
+## LAN (Phase 1)
+# Ethernet interface, its static address/prefix and the home router
+LAN_IFACE=$LAN_IFACE
+LAN_ADDR=$LAN_ADDR
+LAN_GATEWAY=$LAN_GATEWAY
+LAN_UUID=$LAN_UUID
+# Keep Wi-Fi, Bluetooth and mobile radios switched off (1) so traffic can only use Ethernet
+RADIOS_OFF=$RADIOS_OFF
+# LAN addresses allowed to SSH to the gateway (space separated, on this LAN only, never the
+# router; empty = none)
+LAN_SSH_FROM="$LAN_SSH_FROM"
+# Shut down cleanly when on battery at or below this percentage (0 = never)
+BATTERY_SHUTDOWN_PCT=$BATTERY_SHUTDOWN_PCT
+
+## VPN (Phase 2)
+WG_IFACE=$WG_IFACE
+WG_PORT=$WG_PORT
+WG_NET=$WG_NET
+WG_ADDR=$WG_ADDR
+# Clients dial the LAN address ($LAN_IP): nothing outside the building's network can connect.
+# Further private networks of the building that may reach WireGuard (e.g. "192.168.20.0/24"
+# for a second VLAN in the room); the internet and the router never can
+WG_ALLOW_FROM="$WG_ALLOW_FROM"
+
+## Tor (Phase 2)
+# TCP ports VPN clients may reach through Tor. Everything else is refused, which keeps
+# public BitTorrent (random ports) and other non-browsing traffic off Tor.
+TOR_TCP_PORTS="$TOR_TCP_PORTS"
+# 1 = separate Tor circuits per destination too (more privacy, some sites break)
+TOR_ISOLATE_DEST=$TOR_ISOLATE_DEST
+# 1 = Tor state in RAM: nothing on disk, but new entry guards after every reboot
+TOR_STATE_IN_RAM=$TOR_STATE_IN_RAM
+TOR_TRANS_PORT=$TOR_TRANS_PORT
+TOR_DNS_PORT=$TOR_DNS_PORT
+TOR_SOCKS_PORT=$TOR_SOCKS_PORT
+TOR_CONTROL_PORT=$TOR_CONTROL_PORT
+# Tor Browser on admin and --tor-browser peers connects to Tor's SOCKS port on the VPN address
+TOR_CLIENT_SOCKS_PORT=$TOR_CLIENT_SOCKS_PORT
+# Hide Tor use from your ISP: none, snowflake (looks like a video call), obfs4 or meek
+# (Tor Browser's built-in bridges), or custom (your own bridges in /etc/freevpn/tor/bridges.txt,
+# from https://bridges.torproject.org; best: obfs4 or webtunnel). Manage: freevpn bridges
+TOR_BRIDGES=$TOR_BRIDGES
+
+## I2P and I2PSnark (Phase 2)
+# 0 = no I2P at all (your ISP can see that a computer uses I2P, bridges cannot hide that)
+I2P_ENABLED=$I2P_ENABLED
+I2P_VERSION=$I2P_VERSION
+# Fixed I2P port (TCP+UDP); forwarding it on the router improves I2P, but is optional
+I2P_PORT=$I2P_PORT
+I2P_CONSOLE_PORT=$I2P_CONSOLE_PORT
+I2P_PROXY_PORT=$I2P_PROXY_PORT
+I2P_CONSOLE_USER=$I2P_CONSOLE_USER
+# 1 = I2P router state in RAM (new I2P identity at every start)
+I2P_STATE_IN_RAM=$I2P_STATE_IN_RAM
+I2P_MAX_MEMORY=$I2P_MAX_MEMORY
+I2P_BW_IN=$I2P_BW_IN
+I2P_BW_OUT=$I2P_BW_OUT
+I2P_SHARE_PCT=$I2P_SHARE_PCT
+# Torrent downloads (and .torrent files) are kept here, on disk
+I2PSNARK_DIR=$I2PSNARK_DIR
+I2PSNARK_UP_KBPS=$I2PSNARK_UP_KBPS
+
+## RAM and disk
+RAM_SIZE=$RAM_SIZE
+# Compressed swap in RAM (zram) instead of swap on disk
+ZRAM_SWAP=$ZRAM_SWAP
+
+## Updates (Phase 4)
+# Weekly "upgrade": pacman -Syu, newer I2P and bridge transports (signatures checked), then the
+# newest Free-VPN from FREEVPN_REPO; all through Tor
+AUTO_UPDATE=$AUTO_UPDATE
+# A kernel update reboots the gateway at this hour (0-23)
+AUTO_REBOOT_HOUR=$AUTO_REBOOT_HOUR
+# "upgrade" (weekly, or by hand) syncs the server to the newest commit of this repository
+FREEVPN_REPO=$FREEVPN_REPO
+FREEVPN_BRANCH=$FREEVPN_BRANCH
+EOF
+    chmod 0644 "$FREEVPN_CONF"
+}
+
+configure_gateway() {
+    local ifaces n cur gw net
+    if [ -f "$FREEVPN_CONF" ]; then
+        freevpn_load
+        if [ "${FREEVPN_ASSUME_YES:-0}" = 1 ] || ask_yes_no "Keep the network settings from the last install ($LAN_IFACE, $LAN_ADDR)?" y; then
+            info "using the existing $FREEVPN_CONF"
+            return
+        fi
+    fi
+    freevpn_load
+
+    mapfile -t ifaces < <(ethernet_interfaces)
+    [ "${#ifaces[@]}" -gt 0 ] || die "no Ethernet interface found; plug in the Ethernet adapter and try again"
+    LAN_IFACE=${LAN_IFACE:-${ifaces[0]}}
+    if [ "${#ifaces[@]}" -gt 1 ]; then
+        echo "Ethernet interfaces: ${ifaces[*]}"
+        ask "Which one connects to the router" "$LAN_IFACE"
+        LAN_IFACE=$REPLY
+    fi
+    freevpn_valid_ifname "$LAN_IFACE" && [ -e "/sys/class/net/$LAN_IFACE" ] || die "no interface named $LAN_IFACE"
+
+    cur=$(current_ipv4 "$LAN_IFACE")
+    gw=$(current_gateway "$LAN_IFACE")
+    [ -n "$cur" ] || warn "$LAN_IFACE has no address right now; enter the static address by hand"
+    echo "Pick a static address outside the router's DHCP range (or reserve it in the router)."
+    ask "Static address with prefix for $LAN_IFACE" "${LAN_ADDR:-$cur}"
+    LAN_ADDR=$REPLY
+    [[ "$LAN_ADDR" == */* ]] || LAN_ADDR=$LAN_ADDR/24
+    ask "Router (default gateway) address" "${LAN_GATEWAY:-$gw}"
+    LAN_GATEWAY=$REPLY
+
+    LAN_IP=${LAN_ADDR%/*}
+    net=$(cidr_network "$LAN_ADDR")
+    for n in 10.66.66.0/24 10.77.77.0/24 172.31.66.0/24; do
+        if ! cidrs_overlap "$n" "$net"; then
+            WG_NET=$n
+            WG_ADDR=$(int_to_ip $(( $(ip_to_int "${n%/*}") + 1 )))
+            break
+        fi
+    done
+
+    # Only devices on this network can connect: there is no remote access to ask about
+    WG_ENDPOINT=$LAN_IP
+
+    echo "Bridges hide from your ISP that this gateway uses Tor (slower; snowflake needs no setup)."
+    ask "Tor bridges: none, snowflake, obfs4, meek or custom" "$TOR_BRIDGES"
+    case "$REPLY" in none|snowflake|obfs4|meek|custom) TOR_BRIDGES=$REPLY ;; *) warn "unknown choice, keeping $TOR_BRIDGES" ;; esac
+    if ask_yes_no "Run I2P for torrents (your ISP can see I2P use, bridges cannot hide it)?" y; then I2P_ENABLED=1; else I2P_ENABLED=0; fi
+    if ask_yes_no "Upgrade automatically every week (packages and Free-VPN, through Tor, then a reboot at ${AUTO_REBOOT_HOUR}:00)?" y; then AUTO_UPDATE=1; else AUTO_UPDATE=0; fi
+
+    [ -n "$I2P_PORT" ] || I2P_PORT=$(( 20000 + $(od -An -N2 -tu2 /dev/urandom | tr -d ' ') % 20000 ))
+    [ -n "$LAN_UUID" ] || LAN_UUID=$(cat /proc/sys/kernel/random/uuid)
+
+    local problems
+    LAN_PREFIX=${LAN_ADDR#*/}
+    LAN_NET=$net
+    WG_PREFIX=${WG_NET#*/}
+    problems=$(freevpn_validate) || die "these settings are not valid:
+$problems"
+    write_gateway_conf
+    freevpn_load
+    info "wrote $FREEVPN_CONF"
+}
+
+retire_other_network_managers() {
+    local s
+    for s in dhcpcd connmand connman wicd netctl systemd-networkd iwd; do
+        case "$INIT_SYSTEM" in
+            systemd) systemctl is-enabled --quiet "$s" 2>/dev/null || continue ;;
+            *) pkg_installed "${s%d}" || pkg_installed "$s" || continue ;;
+        esac
+        info "disabling $s (NetworkManager manages the link now)"
+        retire_service "$s"
+    done
+}
+
+disable_sleep() {
+    if [ "$INIT_SYSTEM" = systemd ]; then
+        systemctl mask --quiet sleep.target suspend.target hibernate.target \
+            hybrid-sleep.target suspend-then-hibernate.target 2>/dev/null
+        systemctl kill -s HUP systemd-logind 2>/dev/null
+    else
+        pkill -HUP -x elogind-daemon 2>/dev/null || pkill -HUP -x elogind 2>/dev/null
+    fi
+    if pkg_installed acpid; then
+        warn "acpid is installed: check /etc/acpi/handler.sh does not suspend on lid close"
+    fi
+}
+
+# Laptop or desktop: decides the power-on advice (chassis types from the SMBIOS specification)
+# The installer's choice (DESKTOP or LAPTOP), remembered for every upgrade; the hardware decides
+# only on a server installed before there was a choice
+is_laptop() {
+    local hw=${FREEVPN_HARDWARE:-}
+    [ -n "$hw" ] || hw=$(cat "$FREEVPN_ETC/hardware" 2>/dev/null)
+    case "$hw" in laptop) return 0 ;; desktop) return 1 ;; esac
+    case "$(cat /sys/class/dmi/id/chassis_type 2>/dev/null)" in
+        8|9|10|14|30|31|32) return 0 ;;
+    esac
+    ls /sys/class/power_supply/*/type 2>/dev/null | xargs -r cat | grep -qx Battery
+}
+
+power_on_advice() {
+    local vendor model
+    vendor=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null)
+    model=$(cat /sys/class/dmi/id/product_version 2>/dev/null)
+    bold "Automatic power-on (set once in the firmware setup, it cannot be set from Linux)"
+    if ! is_laptop; then
+        info "Desktop/server: BIOS > Power > 'Restore on AC Power Loss' (or 'AC Power Recovery') = Power On"
+        info "Wake-on-LAN is enabled on $LAN_IFACE as well. A small UPS keeps it running through short power cuts."
+        return
+    fi
+    case "$vendor" in
+        LENOVO*) info "Lenovo $model: BIOS > Config > Power > 'Power On with AC Attach' = Enabled" ;;
+        Dell*) info "Dell: BIOS > Power Management > 'AC Behavior' / 'Wake on AC' = Power On" ;;
+        HP*|Hewlett*) info "HP: BIOS > Advanced > Power-On Options > 'Power on when AC detected' = Enabled" ;;
+        ASUS*) info "ASUS: BIOS > Advanced > APM > 'Restore AC Power Loss' = Power On (where offered)" ;;
+        *) info "Look for 'AC Power Recovery', 'Restore on AC power loss' or 'Power on with AC attach'" ;;
+    esac
+    if ls /sys/class/power_supply/*/type 2>/dev/null | xargs -r cat | grep -qx Battery; then
+        info "The battery works as a UPS; below ${BATTERY_SHUTDOWN_PCT}% on battery the watchdog shuts down cleanly."
+    fi
+    info "Wake-on-LAN is enabled on $LAN_IFACE, so another computer can also wake the gateway."
+}
+
+# Bluetooth is removed for good: no packages, no service, no module can load
+# (modprobe.d/90-freevpn-no-bluetooth.conf here, module_blacklist on the kernel line in phase 3)
+remove_bluetooth() {
+    local p m s removed=""
+    for s in bluetooth bluetoothd; do retire_service "$s"; done
+    # Dependents first; bluez-libs stays (a library others may link, inert without the kernel side)
+    for p in blueman bluez-utils bluez-obex bluez-hid2hci bluez-cups bluez-mesh bluez-tools \
+             bluez-openrc bluez-runit bluez-dinit bluez-s6 bluez; do
+        pkg_installed "$p" || continue
+        if pacman -Rns --noconfirm "$p" >/dev/null 2>&1; then removed+=" $p"
+        else warn "could not remove $p (another package needs it); its kernel side is blocked anyway"
+        fi
+    done
+    for m in btusb btintel btintel_pcie btrtl btbcm btmtk btqca btsdio hci_uart bnep rfcomm hidp cmtp bluetooth_6lowpan bluetooth; do
+        modprobe -r -q "$m" 2>/dev/null
+    done
+    command -v rfkill >/dev/null 2>&1 && rfkill block bluetooth 2>/dev/null
+    if lsmod 2>/dev/null | grep -q '^bluetooth '; then
+        warn "the Bluetooth module is still loaded (in use); it is gone after the reboot"
+    else
+        info "Bluetooth removed${removed:+ (packages:$removed)}; no Bluetooth module can load"
+    fi
+}
+
+# No microphone and no camera, built in or plugged in: the sound and video-capture cores cannot
+# load, so no driver for either can (modprobe.d/90-freevpn-no-mic-camera.conf here,
+# module_blacklist on the kernel line in phase 3), and the programs that use them are removed
+remove_mic_and_camera() {
+    local p m removed=""
+    # Dependents first; a package another one needs stays (its hardware cannot work anyway)
+    for p in pavucontrol pulseaudio-alsa pulseaudio-bluetooth pulseaudio wireplumber \
+             pipewire-pulse pipewire-alsa pipewire-jack pipewire-v4l2 pipewire-audio pipewire \
+             alsa-utils alsa-plugins sof-firmware v4l-utils cheese guvcview; do
+        pkg_installed "$p" || continue
+        if pacman -Rns --noconfirm "$p" >/dev/null 2>&1; then removed+=" $p"
+        else warn "could not remove $p (another package needs it); the microphone and camera are blocked anyway"
+        fi
+    done
+    for m in uvcvideo gspca_main videobuf2_v4l2 videodev snd_usb_audio snd_hda_intel snd_sof_pci_intel_tgl \
+             snd_sof_pci_intel_cnl snd_sof_amd_acp snd_acp_pci snd_hda_codec snd_pcm snd soundcore; do
+        modprobe -r -q "$m" 2>/dev/null
+    done
+    if lsmod 2>/dev/null | grep -qE '^(snd|soundcore|videodev) '; then
+        warn "a sound or camera module is still loaded (in use); it is gone after the reboot"
+    else
+        info "microphone and camera removed${removed:+ (packages:$removed)}; no sound or camera module can load"
+    fi
+}
+
+# A server with no desktop: it boots to the text console (login there or over SSH). Display
+# managers are only disabled for the next boot, never stopped, so running the installer from a
+# desktop session does not kill that session.
+headless_boot() {
+    local dm
+    for dm in sddm gdm lightdm lxdm ly greetd xdm lemurs; do
+        freevpn_service_enabled "$dm" || continue
+        remove_service "$dm"
+        info "$dm disabled: from the next boot this machine starts to the text console"
+    done
+    if [ "$INIT_SYSTEM" = systemd ] && [ "$(systemctl get-default 2>/dev/null)" != multi-user.target ]; then
+        systemctl set-default multi-user.target >/dev/null 2>&1 && info "boots to the text console (multi-user.target)"
+    fi
+}
+
+# Laptop power management, set up for a laptop that is plugged in all the time
+setup_tlp() {
+    careful_install tlp
+    [ "$INIT_SYSTEM" = systemd ] || careful_install "$(init_pkg tlp)"
+    if [ "$INIT_SYSTEM" = systemd ]; then
+        # TLP manages radio state itself; systemd-rfkill would fight it
+        systemctl mask --quiet systemd-rfkill.service systemd-rfkill.socket 2>/dev/null
+    fi
+    enable_and_start tlp
+    command -v tlp >/dev/null 2>&1 && tlp start >/dev/null 2>&1
+    info "TLP: laptop profile, battery kept between 75% and 85% for a machine that is always plugged in"
+}
+
+phase1() {
+    bold "=== Phase 1: Ethernet, static address, staying awake, kernel settings ==="
+    careful_install networkmanager iproute2 iputils ethtool util-linux curl
+    [ "$INIT_SYSTEM" = systemd ] || careful_install "$(init_pkg networkmanager)"
+
+    configure_gateway
+
+    install_freevpn_package freevpn-root-lib
+    install_freevpn_package freevpn-root-base
+    install_freevpn_package freevpn-root-server
+    is_laptop && install_freevpn_package freevpn-root-laptop
+    check_freevpn_install
+    remove_renamed_files
+    freevpn_apply_sysctl
+    info "$(is_laptop && echo "laptop and ")server kernel settings applied"
+    echo "$INIT_SYSTEM" > "$FREEVPN_ETC/init"
+    [ -n "${FREEVPN_HARDWARE:-}" ] && echo "$FREEVPN_HARDWARE" > "$FREEVPN_ETC/hardware"
+    # The journal now lives in RAM (journald.conf.d/99-freevpn.conf)
+    [ "$INIT_SYSTEM" = systemd ] && systemctl restart systemd-journald 2>/dev/null
+
+    retire_other_network_managers
+    enable_and_start NetworkManager
+
+    freevpn apply || die "freevpn apply failed"
+
+    if [ -n "${SSH_CONNECTION:-}" ] && [ "$(echo "$SSH_CONNECTION" | awk '{print $3}')" != "$LAN_IP" ]; then
+        warn "your SSH session will drop when $LAN_IFACE switches to $LAN_IP; reconnect to that address"
+    fi
+    nmcli connection reload
+    if nmcli connection up freevpn-lan ifname "$LAN_IFACE" >/dev/null; then
+        info "$LAN_IFACE is up with the static address $LAN_ADDR"
+    else
+        warn "could not activate freevpn-lan right now (cable unplugged?); NetworkManager retries by itself"
+    fi
+
+    disable_sleep
+    headless_boot
+    remove_bluetooth
+    remove_mic_and_camera
+    if [ "$RADIOS_OFF" = 1 ] && command -v rfkill >/dev/null 2>&1; then
+        rfkill block wlan 2>/dev/null; rfkill block wwan 2>/dev/null
+        info "Wi-Fi and mobile radios blocked"
+    fi
+    is_laptop && setup_tlp
+    power_on_advice
+}

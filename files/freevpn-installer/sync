@@ -1,0 +1,118 @@
+#!/bin/bash
+# Sync: brings an installed Free-VPN server in line with this checkout. "upgrade" runs it from
+# the newest commit of the repository, right after updating the packages, so the newest code
+# does the installing. It asks nothing and keeps gateway.conf, the
+# users and the keys. It restarts nothing: the reboot that ends every upgrade starts
+# everything with the new files. Not meant to be run by hand; type: upgrade
+
+set -o pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+export FREEVPN_ASSUME_YES=1
+FREEVPN_FAILED=()
+
+# shellcheck source=lib
+. "$HERE/files/freevpn-installer/lib"
+[ "$EUID" -eq 0 ] || die "sync runs as root, from upgrade: just type upgrade"
+# The runtime library from this checkout (installed by this sync)
+FREEVPN_LIB=$HERE/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn
+# shellcheck source=../freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+. "$FREEVPN_LIB/common"
+# shellcheck source=../freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates
+. "$HERE/files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates"
+for f in "$HERE"/files/freevpn-installer/phase*; do
+    # shellcheck disable=SC1090
+    . "$f"
+done
+
+freevpn() { FREEVPN_LIB=/usr/local/lib/freevpn /usr/local/bin/freevpn "$@"; }
+
+sync_packages() {
+    local p need=()
+    for p in networkmanager iproute2 iputils ethtool util-linux curl wireguard-tools tor nftables \
+             ldns qrencode jq gnupg git; do
+        pkg_installed "$p" || need+=("$p")
+    done
+    [ "$I2P_ENABLED" = 1 ] && ! pkg_installed jre-openjdk-headless && need+=(jre-openjdk-headless)
+    if [ "$INIT_SYSTEM" != systemd ]; then
+        pkg_installed "$(init_pkg networkmanager)" || need+=("$(init_pkg networkmanager)")
+    fi
+    if is_laptop; then
+        pkg_installed tlp || need+=(tlp)
+        [ "$INIT_SYSTEM" = systemd ] || pkg_installed "$(init_pkg tlp)" || need+=("$(init_pkg tlp)")
+    fi
+    [ "${#need[@]}" -eq 0 ] || careful_install "${need[@]}"
+}
+
+sync_system() {
+    local services commit
+    bold "=== Free-VPN sync ==="
+    freevpn_load
+    if [ ! -f "$FREEVPN_CONF" ] || [ ! -f "$FREEVPN_KEYS/server.key" ]; then
+        die "there is no Free-VPN installation to sync here; install one first: ./installer"
+    fi
+    commit=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null)
+    info "syncing to Free-VPN ${commit:-(working copy)}"
+    sync_packages
+
+    # Every file, as the phases deliver them; gateway.conf, peers and keys are not in any package
+    install_freevpn_package freevpn-root-lib
+    install_freevpn_package freevpn-root-base
+    install_freevpn_package freevpn-root-server
+    is_laptop && install_freevpn_package freevpn-root-laptop
+    install_freevpn_package freevpn-root-services
+    install_freevpn_package "freevpn-init-$INIT_SYSTEM"
+    install_freevpn_package freevpn-root-firewall
+    install_freevpn_package freevpn-root-overlay
+    install_freevpn_package freevpn-root-automation
+    install_verify
+    check_freevpn_install
+    remove_renamed_files
+    chmod 0755 /etc/NetworkManager/dispatcher.d/90-freevpn-recover
+    echo "$INIT_SYSTEM" > "$FREEVPN_ETC/init"
+    [ -f "$FREEVPN_ETC/hardware" ] || { is_laptop && echo laptop || echo desktop; } > "$FREEVPN_ETC/hardware"
+    # The RAM overlay of an earlier version kept its disk view here; only empty folders remain
+    [ -d /var/lib/ramoverlay ] && find /var/lib/ramoverlay -depth -type d -empty -delete 2>/dev/null
+    freevpn_load
+
+    # Settings, generated files and the firewall (replaced atomically, so a ruleset that does
+    # not load shows up here, while the previous one keeps protecting the server)
+    freevpn_apply_sysctl
+    freevpn apply >/dev/null || warn "freevpn apply failed; the previous generated files stay"
+    /usr/local/lib/freevpn/svc firewall start ||
+        { warn "the new firewall did not load"; FREEVPN_FAILED+=(firewall); }
+
+    # Things a package update can bring back
+    remove_bluetooth
+    remove_mic_and_camera
+    headless_boot
+    for s in tor i2prouter nftables systemd-resolved; do retire_service "$s"; done
+
+    # Services: enabled, so the reboot starts every one of them with the new files
+    services="freevpn-overlay freevpn-firewall freevpn-wireguard freevpn-tor freevpn-watchdog freevpn-powerkey"
+    [ "$I2P_ENABLED" = 1 ] && services+=" freevpn-i2p"
+    for s in $services; do add_service "$s"; done
+    is_laptop && add_service tlp
+    reload_s6_db
+
+    # Boot loader, only where phase 3 installed Free-VPN's kernel line
+    if [ -f "$GRUB_DIR/grub.freevpn" ]; then
+        apply_kernel_params || { warn "the kernel command line was not updated"; FREEVPN_FAILED+=(grub); }
+    fi
+
+    # Hardening, every time (the original, or Free-VPN's edition)
+    hardening_script_run
+    harden_ssh
+
+    install -d -m 0755 "$FREEVPN_STATE"
+    [ -n "$commit" ] && echo "$commit $(date +%s)" > "$FREEVPN_STATE/commit"
+    [ "${#FREEVPN_FAILED[@]}" -eq 0 ] || { warn "synced, but these did not install: ${FREEVPN_FAILED[*]}"; return 1; }
+    return 0
+}
+
+INIT_SYSTEM=$(detect_init_system)
+export FREEVPN_INIT=$INIT_SYSTEM
+case "$INIT_SYSTEM" in
+    systemd|openrc|runit|dinit|s6) ;;
+    *) die "could not tell which init system runs this machine" ;;
+esac
+sync_system

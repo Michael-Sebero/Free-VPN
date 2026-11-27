@@ -1,0 +1,284 @@
+#!/bin/bash
+# Free-VPN client installer for an Arch Linux or Artix computer (systemd, OpenRC, runit, dinit
+# or s6) that connects through the Free-VPN server. It installs the tunnel the server made, a
+# kill switch that blocks everything outside the tunnel (DNS and the local network included),
+# automatic connection at boot, freevpn-browser, which keeps all browsing data in RAM, and
+# qBittorrent, set to torrent through the server's I2P only.
+#
+#   ./client-installer
+#
+# Bring the client file the server made (freevpn-NAME.conf, on a USB stick for example): it is
+# found there. Run it again to install a new client file or to remove the client.
+
+set -o pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+case "${1:-}" in
+    "") ;;
+    -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "The client installer takes no options; just run: ./client-installer" >&2; exit 2 ;;
+esac
+
+# shellcheck source=files/freevpn-installer/lib
+. "$HERE/files/freevpn-installer/lib"
+FREEVPN_LIB=$HERE/files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn
+# shellcheck source=files/freevpn-packages/freevpn-root-lib/usr/local/lib/freevpn/common
+. "$FREEVPN_LIB/common"
+# Started as a normal user: asks for the password and runs again as root
+freevpn_as_root
+# shellcheck source=files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates
+. "$HERE/files/freevpn-packages/freevpn-root-base/usr/local/lib/freevpn/updates"
+
+export FREEVPN_ASSUME_YES=0
+CLIENT_ETC=/etc/freevpn-client
+WG_IFACE=freevpn
+CONF_FILE=""
+DISTRO=$(detect_distro)
+INIT_SYSTEM=$(detect_init_system)
+export FREEVPN_INIT=$INIT_SYSTEM
+FREEVPN_SERVICES="freevpn-client-killswitch freevpn-client-tunnel"
+case "$INIT_SYSTEM" in
+    systemd|openrc|runit|dinit|s6) ;;
+    *) die "could not tell which init system runs this machine" ;;
+esac
+
+remove_client() {
+    local s
+    bold "Removing the Free-VPN client"
+    for s in freevpn-client-tunnel freevpn-client-killswitch; do
+        stop_service "$s"
+        remove_service "$s"
+    done
+    reload_s6_db
+    ip link show "$WG_IFACE" >/dev/null 2>&1 && wg-quick down "$WG_IFACE"
+    nft delete table inet freevpn_client 2>/dev/null
+    rm -f "/etc/wireguard/$WG_IFACE.conf" /usr/local/bin/freevpn-client /usr/local/bin/freevpn-browser \
+          /etc/NetworkManager/conf.d/90-freevpn-client.conf
+    rm -rf "$CLIENT_ETC" /usr/local/lib/freevpn-client
+    rm -rf /etc/systemd/system/freevpn-client-*.service /etc/init.d/freevpn-client-* \
+           /etc/runit/sv/freevpn-client-* /etc/dinit.d/freevpn-client-* /etc/s6/sv/freevpn-client-*
+    mountpoint -q /run/freevpn-ram && umount /run/freevpn-ram
+    bold "Removed. This computer uses its normal internet connection again."
+}
+
+# Client files the server made, wherever they were brought: USB sticks, this folder, the home folder
+find_client_files() {
+    local user home
+    user=$(invoking_user)
+    home=$([ -n "$user" ] && getent passwd "$user" | cut -d: -f6)
+    find "$PWD" "$HERE" ${home:+"$home" "$home/Downloads"} /run/media /media /mnt \
+         -maxdepth 3 -type f -name 'freevpn-*.conf' 2>/dev/null | sort -u
+}
+
+pick_client_file() {
+    local files=() f n i
+    while IFS= read -r f; do files+=("$f"); done < <(find_client_files)
+    if [ "${#files[@]}" -eq 1 ]; then
+        CONF_FILE=${files[0]}
+        info "using the client file $CONF_FILE"
+        return
+    elif [ "${#files[@]}" -gt 1 ]; then
+        bold "Select the client file"
+        for i in "${!files[@]}"; do echo "$((i + 1)). ${files[$i]}"; done
+        while :; do
+            read -r -p "Enter your choice (1-${#files[@]}): " n || die "no client file chosen. Nothing was changed."
+            if [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "${#files[@]}" ]; then
+                CONF_FILE=${files[$((n - 1))]}
+                return
+            fi
+            echo "Enter a number from 1 to ${#files[@]}." >&2
+        done
+    fi
+    echo "No client file (freevpn-NAME.conf) was found on a USB stick, in this folder or in your home folder."
+    echo "Make one on the server: freevpn peer show NAME > /path/to/usb-stick/freevpn-NAME.conf"
+    ask "Path to the client file" ""
+    [ -n "$REPLY" ] || die "no client file given. Nothing was changed."
+    CONF_FILE=$(readlink -f -- "$REPLY")
+}
+
+# Sets KEY=VALUE in [SECTION] of an INI file, adding the section or key when missing
+# (keys are passed through the environment: qBittorrent's contain backslashes)
+ini_set() {
+    local f=$1 tmp
+    tmp=$(mktemp) || return 1
+    SEC="[$2]" KEY="$3" VAL="$4" awk '
+        BEGIN { sec = ENVIRON["SEC"]; key = ENVIRON["KEY"]; val = ENVIRON["VAL"] }
+        $0 == sec { insec = 1; print; next }
+        /^\[/ { if (insec && !done) { print key "=" val; done = 1 } insec = 0 }
+        insec && index($0, key "=") == 1 { if (!done) { print key "=" val; done = 1 } next }
+        { print }
+        END { if (!done) { if (!insec) print sec; print key "=" val } }
+    ' "$f" > "$tmp" && cat "$tmp" > "$f"
+    rm -f "$tmp"
+}
+
+# Torrents: qBittorrent, set to I2P only through the server's SAM bridge. Peers see an I2P
+# destination, never this computer's or the building's address. Its safety does not rest on
+# these settings: the server refuses public BitTorrent and the kill switch blocks anything
+# outside the tunnel, so a setting changed by mistake cannot expose anyone.
+setup_torrents() {
+    local user=$1 home group conf k
+    home=$(getent passwd "$user" | cut -d: -f6)
+    group=$(id -gn "$user")
+    [ -n "$home" ] && [ -d "$home" ] || return 0
+    pkg_installed qbittorrent || careful_install qbittorrent || { warn "qBittorrent was not installed"; return 0; }
+    if pgrep -u "$user" -x qbittorrent >/dev/null 2>&1; then
+        warn "qBittorrent is open: close it, then run the client installer again so it torrents through I2P"
+        return 0
+    fi
+    conf=$home/.config/qBittorrent/qBittorrent.conf
+    install -d -o "$user" -g "$group" -m 0700 "$home/.config" "$home/.config/qBittorrent"
+    [ -f "$conf" ] || install -o "$user" -g "$group" -m 0600 /dev/null "$conf"
+    while read -r k v; do
+        ini_set "$conf" BitTorrent "$k" "$v"
+    done <<EOF
+Session\I2P\Enabled true
+Session\I2P\Address $GW_WG_ADDR
+Session\I2P\Port 7656
+Session\I2P\MixedMode false
+Session\DHTEnabled false
+Session\PeXEnabled false
+Session\LSDEnabled false
+Session\AnonymousModeEnabled true
+EOF
+    info "qBittorrent torrents through I2P only (the server's SAM bridge at $GW_WG_ADDR:7656)"
+}
+
+# key = value from the WireGuard file
+wgval() {
+    awk -F' *= *' -v k="$1" 'tolower($1) == tolower(k) { sub(/^[^=]*= */, ""); print; exit }' "$CONF_FILE"
+}
+
+install_client() {
+    local PRIVATE_KEY CLIENT_ADDR GW_WG_ADDR SERVER_KEY PSK ENDPOINT GW_PORT GW_HOST GW_ENDPOINT_IP
+    local need=() p hs user
+
+    pick_client_file
+    [ -r "$CONF_FILE" ] || die "cannot read $CONF_FILE"
+
+    PRIVATE_KEY=$(wgval PrivateKey)
+    CLIENT_ADDR=$(wgval Address); CLIENT_ADDR=${CLIENT_ADDR%%/*}; CLIENT_ADDR=${CLIENT_ADDR%%,*}
+    GW_WG_ADDR=$(wgval DNS); GW_WG_ADDR=${GW_WG_ADDR%%,*}
+    SERVER_KEY=$(wgval PublicKey)
+    PSK=$(wgval PresharedKey)
+    ENDPOINT=$(wgval Endpoint)
+    GW_PORT=${ENDPOINT##*:}
+    GW_HOST=${ENDPOINT%:*}
+    [ -n "$PRIVATE_KEY" ] && [ -n "$SERVER_KEY" ] && [ -n "$ENDPOINT" ] || die "$CONF_FILE is not a WireGuard client configuration"
+    # The preshared key makes the tunnel quantum-resistant; a file without one is refused
+    [ -n "$PSK" ] || die "$CONF_FILE has no PresharedKey; make a new one on the server: freevpn peer rekey NAME"
+    valid_ipv4 "$CLIENT_ADDR" && valid_ipv4 "$GW_WG_ADDR" || die "$CONF_FILE has no IPv4 Address/DNS from a Free-VPN"
+    valid_port "$GW_PORT" || die "bad Endpoint port in $CONF_FILE"
+
+    bold "Free-VPN client install on $DISTRO with $INIT_SYSTEM"
+    if valid_ipv4 "$GW_HOST"; then
+        GW_ENDPOINT_IP=$GW_HOST
+    else
+        # The kill switch allows exactly one address, so a name is resolved once, now
+        GW_ENDPOINT_IP=$(getent ahostsv4 "$GW_HOST" | awk 'NR == 1 { print $1 }')
+        valid_ipv4 "$GW_ENDPOINT_IP" || die "cannot resolve $GW_HOST"
+        warn "$GW_HOST resolved to $GW_ENDPOINT_IP; if that address changes, run the client installer again"
+    fi
+
+    preload_kernel_modules
+    for p in wireguard-tools nftables iproute2 curl ldns util-linux gnupg xz; do
+        pkg_installed "$p" || need+=("$p")
+    done
+    if [ "${#need[@]}" -gt 0 ]; then
+        # Installing from stale package databases fails or makes a partial upgrade
+        info "installing ${need[*]} (with a full system update)"
+        system_upgrade
+        careful_install "${need[@]}" || die "could not install ${need[*]}"
+    fi
+
+    install_freevpn_package freevpn-root-lib
+    install_freevpn_package freevpn-root-client
+    install_freevpn_package "freevpn-client-init-$INIT_SYSTEM"
+    check_freevpn_install
+
+    install -d -m 0755 "$CLIENT_ETC"
+    echo "$INIT_SYSTEM" > "$CLIENT_ETC/init"
+    cat > "$CLIENT_ETC/client.conf" <<EOF
+# Free-VPN client settings (written by the client installer)
+WG_IFACE=$WG_IFACE
+GW_ENDPOINT_IP=$GW_ENDPOINT_IP
+GW_PORT=$GW_PORT
+GW_WG_ADDR=$GW_WG_ADDR
+CLIENT_ADDR=$CLIENT_ADDR
+I2P_PROXY_PORT=4444
+# Tor Browser uses the server's Tor here (admin and --tor-browser peers only)
+TOR_SOCKS_PORT=9150
+# Nothing on the local network is reachable outside the tunnel
+ALLOW_LAN=""
+# RAM for freevpn-browser
+RAM_SIZE=2G
+EOF
+
+    # DNS is not set in the tunnel: the kill switch sends every DNS query to the server,
+    # whichever resolver this computer uses, so no resolvconf is needed. IPv6 stays outside
+    # the tunnel, where the kill switch refuses it.
+    install -d -m 0700 /etc/wireguard
+    (
+        umask 077
+        cat > "/etc/wireguard/$WG_IFACE.conf" <<EOF
+# Free-VPN tunnel (written by the client installer from $(basename "$CONF_FILE"))
+[Interface]
+PrivateKey = $PRIVATE_KEY
+Address = $CLIENT_ADDR/32
+
+[Peer]
+PublicKey = $SERVER_KEY
+PresharedKey = $PSK
+Endpoint = $GW_ENDPOINT_IP:$GW_PORT
+AllowedIPs = 0.0.0.0/0
+PersistentKeepalive = 25
+EOF
+    )
+
+    [ "$INIT_SYSTEM" = systemd ] && retire_service "wg-quick@$WG_IFACE"
+    ip link show "$WG_IFACE" >/dev/null 2>&1 && wg-quick down "$WG_IFACE" >/dev/null 2>&1
+    nmcli general reload conf >/dev/null 2>&1
+
+    enable_and_start freevpn-client-killswitch freevpn-client-tunnel
+
+    # It holds this computer's private key and is installed now
+    shred -u "$CONF_FILE" 2>/dev/null || rm -f "$CONF_FILE"
+    info "deleted $CONF_FILE (it held this computer's private key)"
+
+    echo
+    info "waiting for the first handshake with the server..."
+    for _ in $(seq 1 20); do
+        hs=$(wg show "$WG_IFACE" latest-handshakes 2>/dev/null | awk '{print $2}' | head -n1)
+        [ "${hs:-0}" -gt 0 ] && break
+        sleep 1
+    done
+    user=$(invoking_user)
+    if [ -n "$user" ] && [ "${hs:-0}" -gt 0 ] && timeout 3 bash -c "exec 3<>/dev/tcp/$GW_WG_ADDR/9150" 2>/dev/null; then
+        info "this computer may use Tor Browser through the server: downloading it and checking its signature"
+        runuser -u "$user" -- /usr/local/bin/freevpn-browser --install-tor-browser ||
+            warn "Tor Browser was not installed; run the client installer again later"
+    fi
+    [ -n "$user" ] && setup_torrents "$user"
+    bash "$HERE/verify" --client
+    echo
+    bold "Done. This computer now reaches the internet only through the Free-VPN."
+    echo "  Status:              freevpn-client status"
+    echo "  Browse (RAM only):   freevpn-browser"
+    echo "  Torrents (I2P only): qBittorrent; use torrents and magnet links from I2P sites (.i2p)"
+}
+
+if [ -f "$CLIENT_ETC/client.conf" ]; then
+    bold "The Free-VPN client is installed"
+    echo "1. UPDATE  (install a new client file from the server)"
+    echo "2. REMOVE  (this computer uses its normal internet connection again)"
+    while :; do
+        read -r -p "Enter your choice (1-2): " choice || { echo "No choice entered. Nothing was changed." >&2; exit 1; }
+        case "$choice" in
+            1) install_client; break ;;
+            2) remove_client; break ;;
+        esac
+        echo "Enter 1 or 2." >&2
+    done
+else
+    install_client
+fi

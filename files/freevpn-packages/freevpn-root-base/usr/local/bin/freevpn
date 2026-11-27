@@ -1,0 +1,574 @@
+#!/bin/bash
+# freevpn: manage the Free-VPN.
+#
+#   freevpn status                          services, Tor, bridges, I2P, clients, firewall, updates
+#   freevpn apply                           re-render configs from /etc/freevpn and reload what changed
+#   freevpn peer add NAME [--admin] [--tor-browser] [--pubkey KEY]
+#   freevpn peer set NAME admin=0|1 tor-browser=0|1
+#   freevpn peer show NAME [--qr]           the client file (kept in RAM only, until reboot)
+#   freevpn peer rekey NAME                 new keys and a new client file
+#   freevpn peer remove NAME
+#   freevpn peer list
+#   freevpn bridges [status]                Tor bridges in use
+#   freevpn bridges use none|snowflake|obfs4|meek|custom
+#   freevpn bridges add 'obfs4 1.2.3.4:443 FINGERPRINT cert=... iat-mode=0'
+#   freevpn bridges clear
+#   freevpn console-password [--random]     set the I2P console / I2PSnark password
+#   freevpn firewall reload|status|unload
+#   freevpn upgrade                         the same as typing: upgrade (packages, then the newest
+#                                           Free-VPN, then a reboot); also runs by itself weekly
+#   freevpn wipe --yes [--no-poweroff]      destroy keys, users and RAM state, then power off
+#   freevpn restart [tor|i2p|wireguard|firewall|watchdog|overlay|all]
+#   freevpn logs [N]                        last N lines of the RAM logs
+
+FREEVPN_LIB=${FREEVPN_LIB:-/usr/local/lib/freevpn}
+# shellcheck source=../lib/freevpn/common
+. "$FREEVPN_LIB/common"
+freevpn_load
+
+B='\e[1m' G='\e[32m' R='\e[31m' Y='\e[33m' N='\e[0m'
+
+die() { printf "${R}freevpn: %s${N}\n" "$*" >&2; exit 1; }
+
+# Started as a normal user: asks for the password and runs again as root
+need_root() { freevpn_as_root "$@"; }
+
+# set_conf KEY VALUE: changes one setting in gateway.conf
+set_conf() {
+    if grep -q "^$1=" "$FREEVPN_CONF"; then
+        sed -i "s|^$1=.*|$1=$2|" "$FREEVPN_CONF"
+    else
+        printf '%s=%s\n' "$1" "$2" >> "$FREEVPN_CONF"
+    fi
+    freevpn_load
+}
+
+# set_peer_value FILE KEY VALUE
+set_peer_value() {
+    if grep -q "^$2=" "$1"; then
+        sed -i "s|^$2=.*|$2=$3|" "$1"
+    else
+        printf '%s=%s\n' "$2" "$3" >> "$1"
+    fi
+}
+
+### APPLY ###
+
+cmd_apply() {
+    local problems
+    problems=$(freevpn_validate) || die "gateway.conf has problems:
+$problems"
+    install -d -m 0755 "$FREEVPN_GEN"
+    install -d -m 0700 "$FREEVPN_PEERS" "$FREEVPN_KEYS"
+    freevpn_render
+    case " $FREEVPN_CHANGED " in
+        *" firewall "*)
+            if freevpn_firewall_required && freevpn_firewall_loaded; then
+                freevpn_firewall_load && echo "firewall reloaded"
+            fi
+            ;;
+    esac
+    case " $FREEVPN_CHANGED " in
+        *" wireguard "*)
+            if ip link show "$WG_IFACE" >/dev/null 2>&1; then
+                "$FREEVPN_LIB/svc" wireguard reload && echo "WireGuard peers reloaded"
+            fi
+            ;;
+    esac
+    case " $FREEVPN_CHANGED " in
+        *" tor "*)
+            if freevpn_service_running freevpn-tor; then
+                freevpn_service restart freevpn-tor && echo "Tor restarted"
+            fi
+            ;;
+    esac
+    case " $FREEVPN_CHANGED " in
+        *" network "*)
+            if command -v nmcli >/dev/null 2>&1; then
+                nmcli connection reload
+                echo "NetworkManager profile freevpn-lan updated (activate with: nmcli connection up freevpn-lan)"
+            fi
+            ;;
+    esac
+    echo "applied${FREEVPN_CHANGED:+ (changed:$FREEVPN_CHANGED)}"
+}
+
+### PEERS ###
+
+next_free_addr() {
+    local net=${WG_NET%/*} p=$WG_PREFIX first last i ip used=" $WG_ADDR " f
+    for f in $(freevpn_peer_files); do
+        freevpn_read_peer "$f"
+        used+="$PEER_ADDR "
+    done
+    first=$(( $(ip_to_int "$net") & $(prefix_mask "$p") ))
+    last=$(( first + (1 << (32 - p)) - 1 ))
+    for ((i = first + 2; i < last; i++)); do
+        ip=$(int_to_ip "$i")
+        case "$used" in *" $ip "*) continue ;; esac
+        echo "$ip"
+        return 0
+    done
+    return 1
+}
+
+# The client's private key goes into this RAM file and nowhere else
+write_client_conf() {
+    freevpn_read_peer "$FREEVPN_PEERS/$1.peer"
+    PEER_CLIENT_KEY=$2
+    install -d -m 0700 "$FREEVPN_CLIENTS"
+    ( umask 077; freevpn_client_conf > "$FREEVPN_CLIENTS/$1.conf" )
+}
+
+client_conf_help() {
+    echo "Client file (RAM only, until the next reboot): $FREEVPN_CLIENTS/$1.conf"
+    echo "  phone or other device: freevpn peer show $1 --qr"
+    echo "  Linux desktop:         freevpn peer show $1 > /path/to/usb-stick/freevpn-$1.conf"
+    echo "                         then on the desktop: ./client-installer"
+}
+
+cmd_peer_add() {
+    local name=$1 admin=0 torbrowser=0 pubkey="" client_key="" psk addr
+    shift || true
+    freevpn_valid_peer_name "$name" || die "peer name must be 1-32 letters, digits, - or _"
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --admin) admin=1 ;;
+            --tor-browser) torbrowser=1 ;;
+            --pubkey) pubkey=${2:-}; shift ;;
+            *) die "unknown option $1" ;;
+        esac
+        shift
+    done
+    [ -f "$FREEVPN_PEERS/$name.peer" ] && die "peer $name already exists"
+    [ -f "$FREEVPN_KEYS/server.key" ] || die "no server key yet (run ./installer)"
+    if [ -n "$pubkey" ]; then
+        [[ "$pubkey" =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw480]=$ ]] || die "that is not a WireGuard public key"
+    else
+        client_key=$(wg genkey)
+        pubkey=$(printf '%s\n' "$client_key" | wg pubkey)
+    fi
+    psk=$(wg genpsk)
+    addr=$(next_free_addr) || die "no free address left in $WG_NET"
+    install -d -m 0700 "$FREEVPN_PEERS"
+    (
+        umask 077
+        cat > "$FREEVPN_PEERS/$name.peer" <<EOF
+NAME=$name
+ADDR=$addr
+PUBKEY=$pubkey
+PSK=$psk
+ADMIN=$admin
+TORBROWSER=$torbrowser
+EOF
+    )
+    cmd_apply >/dev/null
+    echo "Added $name as $addr$([ "$admin" = 1 ] && echo " (admin: I2P console, I2PSnark, SSH, Tor Browser)")$([ "$admin" = 0 ] && [ "$torbrowser" = 1 ] && echo " (may use Tor Browser)")"
+    if [ -n "$client_key" ]; then
+        write_client_conf "$name" "$client_key"
+        client_conf_help "$name"
+    else
+        echo "The device keeps its own private key; give it this server information:"
+        echo "  PublicKey  = $(freevpn_server_pubkey)"
+        echo "  PresharedKey = $psk"
+        echo "  Address    = $addr/32, DNS = $WG_ADDR, Endpoint = $WG_ENDPOINT:$WG_PORT"
+    fi
+}
+
+cmd_peer_set() {
+    local name=$1 f kv
+    shift || true
+    f=$FREEVPN_PEERS/$name.peer
+    freevpn_valid_peer_name "$name" && [ -f "$f" ] || die "no peer named $name"
+    [ $# -gt 0 ] || die "usage: freevpn peer set NAME admin=0|1 tor-browser=0|1"
+    for kv in "$@"; do
+        case "$kv" in
+            admin=[01]) set_peer_value "$f" ADMIN "${kv#*=}" ;;
+            tor-browser=[01]) set_peer_value "$f" TORBROWSER "${kv#*=}" ;;
+            *) die "unknown setting $kv (admin=0|1, tor-browser=0|1)" ;;
+        esac
+    done
+    cmd_apply >/dev/null
+    echo "updated $name"
+}
+
+cmd_peer_rekey() {
+    local name=$1 f client_key
+    f=$FREEVPN_PEERS/$name.peer
+    freevpn_valid_peer_name "$name" && [ -f "$f" ] || die "no peer named $name"
+    client_key=$(wg genkey)
+    set_peer_value "$f" PUBKEY "$(printf '%s\n' "$client_key" | wg pubkey)"
+    set_peer_value "$f" PSK "$(wg genpsk)"
+    sed -i '/^CLIENT_KEY=/d' "$f"
+    cmd_apply >/dev/null
+    write_client_conf "$name" "$client_key"
+    echo "New keys for $name; its old configuration stopped working"
+    client_conf_help "$name"
+}
+
+cmd_peer_remove() {
+    local name=$1
+    freevpn_valid_peer_name "$name" || die "invalid peer name"
+    [ -f "$FREEVPN_PEERS/$name.peer" ] || die "no peer named $name"
+    rm -f "$FREEVPN_PEERS/$name.peer" "$FREEVPN_CLIENTS/$name.conf"
+    cmd_apply >/dev/null
+    echo "Removed $name; its key no longer works"
+}
+
+cmd_peer_list() {
+    local f dump now_s line pk hs rx tx age role
+    dump=$(wg show "$WG_IFACE" dump 2>/dev/null | tail -n +2)
+    now_s=$(date +%s)
+    printf "${B}%-20s %-15s %-12s %-14s %s${N}\n" NAME ADDRESS ROLE HANDSHAKE TRANSFER
+    for f in $(freevpn_peer_files); do
+        freevpn_read_peer "$f"
+        hs="never" rx=0 tx=0
+        # Columns: pubkey psk endpoint allowed-ips latest-handshake rx tx keepalive. The
+        # endpoint (the client's real IP) is deliberately never printed or stored.
+        line=$(printf '%s\n' "$dump" | awk -v k="$PEER_PUBKEY" '$1 == k')
+        if [ -n "$line" ]; then
+            read -r pk _ _ _ age rx tx _ <<< "$line"
+            [ "$age" -gt 0 ] 2>/dev/null && hs="$(( now_s - age ))s ago"
+        fi
+        if [ "$PEER_ADMIN" = 1 ]; then role=admin
+        elif [ "$PEER_TORBROWSER" = 1 ]; then role=tor-browser
+        else role=user
+        fi
+        printf '%-20s %-15s %-12s %-14s %s\n' "$PEER_NAME" "$PEER_ADDR" "$role" "$hs" \
+            "$(numfmt --to=iec "$rx" 2>/dev/null || echo "$rx") down / $(numfmt --to=iec "$tx" 2>/dev/null || echo "$tx") up"
+    done
+}
+
+cmd_peer_show() {
+    local name=$1 qr=0
+    [ "${2:-}" = --qr ] && qr=1
+    freevpn_valid_peer_name "$name" && [ -f "$FREEVPN_PEERS/$name.peer" ] || die "no peer named $name"
+    [ -f "$FREEVPN_CLIENTS/$name.conf" ] ||
+        die "$name's client file is gone (it lives in RAM and does not survive a reboot); make a new one: freevpn peer rekey $name"
+    if [ "$qr" = 1 ]; then
+        command -v qrencode >/dev/null 2>&1 || die "install qrencode for QR codes"
+        qrencode -t ansiutf8 < "$FREEVPN_CLIENTS/$name.conf"
+    else
+        cat "$FREEVPN_CLIENTS/$name.conf"
+    fi
+}
+
+### BRIDGES ###
+
+cmd_bridges() {
+    local f=$FREEVPN_ETC/tor/bridges.txt n used
+    case "${1:-status}" in
+        status)
+            n=$(freevpn_bridge_lines | grep -c .)
+            used=$(tor_control "GETCONF UseBridges" | sed -n 's/^250 UseBridges=//p')
+            printf 'bridges: %s (%s lines, transports: %s)\n' "$TOR_BRIDGES" "$n" "$(freevpn_bridge_transports | paste -sd' ' -)"
+            printf 'Tor is using bridges: %s\n' "$([ "$used" = 1 ] && echo yes || echo no)"
+            printf 'transports installed: %s\n' "$(cat "$FREEVPN_PT_DIR/.freevpn-version" 2>/dev/null || echo no) ($FREEVPN_PT_DIR)"
+            ;;
+        use)
+            case "${2:-}" in
+                none|snowflake|obfs4|meek|custom) set_conf TOR_BRIDGES "$2" ;;
+                *) die "usage: freevpn bridges use none|snowflake|obfs4|meek|custom" ;;
+            esac
+            if [ "$2" != none ] && [ -z "$(freevpn_bridge_lines)" ]; then
+                echo "warning: no bridge lines for '$2' yet (custom: freevpn bridges add 'LINE'; others: upgrade)" >&2
+            fi
+            cmd_apply
+            ;;
+        add)
+            [[ "${2:-}" =~ ^([Bb]ridge[[:space:]]+)?[A-Za-z0-9_.:\[]+[[:space:]][][A-Za-z0-9_.:=/,+%@[:space:]-]+$ ]] ||
+                die "that does not look like a bridge line (get them from https://bridges.torproject.org)"
+            install -d -m 0755 "$FREEVPN_ETC/tor"
+            ( umask 077; printf '%s\n' "$2" >> "$f" )
+            [ "$TOR_BRIDGES" = custom ] || set_conf TOR_BRIDGES custom
+            cmd_apply
+            ;;
+        clear)
+            rm -f "$f"
+            [ "$TOR_BRIDGES" = custom ] && set_conf TOR_BRIDGES none
+            cmd_apply
+            ;;
+        *) die "usage: freevpn bridges [status|use MODE|add 'LINE'|clear]" ;;
+    esac
+}
+
+### I2P CONSOLE PASSWORD ###
+
+cmd_console_password() {
+    local pw pw2 hash
+    if [ "${1:-}" = --random ]; then
+        pw=$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)
+    else
+        read -r -s -p "New I2P console password for user '$I2P_CONSOLE_USER': " pw; echo
+        read -r -s -p "Again: " pw2; echo
+        [ "$pw" = "$pw2" ] || die "passwords differ"
+        [ "${#pw}" -ge 10 ] || die "use at least 10 characters"
+    fi
+    # Same digest I2P stores: MD5("user:i2prouter:password"), see ConsolePasswordManager
+    hash=$(printf '%s:i2prouter:%s' "$I2P_CONSOLE_USER" "$pw" | md5sum | cut -d' ' -f1)
+    install -d -m 0700 "$FREEVPN_ETC/i2p"
+    ( umask 077; printf '%s %s\n' "$I2P_CONSOLE_USER" "$hash" > "$FREEVPN_ETC/i2p/console.auth" )
+    [ "${1:-}" = --random ] && printf 'I2P console user: %s\nI2P console password: %s\n' "$I2P_CONSOLE_USER" "$pw"
+    if freevpn_service_running freevpn-i2p; then
+        freevpn_service restart freevpn-i2p >/dev/null && echo "I2P restarted with the new password"
+    fi
+}
+
+### FIREWALL ###
+
+cmd_firewall() {
+    case "${1:-status}" in
+        reload)
+            freevpn_firewall_required || die "the firewall is not installed yet (run ./installer)"
+            freevpn_firewall_load && echo "firewall reloaded"
+            ;;
+        status)
+            if freevpn_firewall_loaded; then
+                printf "${G}loaded${N}\n"
+                nft list counters table inet freevpn 2>/dev/null |
+                    awk '/counter /{name=$2} /packets/{printf "  %-18s %s packets\n", name, $2}'
+            else
+                printf "${R}NOT loaded${N}\n"
+            fi
+            printf 'ip_forward=%s (must be 0)\n' "$(cat /proc/sys/net/ipv4/ip_forward)"
+            ;;
+        unload)
+            [ "${2:-}" = --yes ] || die "this removes the kill switch for the gateway's own traffic; repeat with --yes"
+            nft delete table inet freevpn && echo "firewall unloaded; VPN clients stay cut off (no forwarding). freevpn firewall reload restores it"
+            ;;
+        *) die "usage: freevpn firewall reload|status|unload" ;;
+    esac
+}
+
+### UPGRADE ###
+
+update_lock() {
+    install -d -m 0755 "$FREEVPN_RAM"
+    exec 9>"$FREEVPN_RAM/update.lock"
+    flock -n 9 || die "an upgrade is already running"
+    # shellcheck source=../lib/freevpn/updates
+    . "$FREEVPN_LIB/updates"
+}
+
+# System packages, then I2P and the bridge transports (signatures checked). Through Tor.
+# Nothing is restarted: the reboot that ends every upgrade starts the new versions.
+update_packages() {
+    local latest have m
+    freevpn_log upgrade "updating the packages"
+
+    # A kernel update deletes the running kernel's modules; keep the ones the gateway needs
+    # until the reboot
+    for m in wireguard nf_tables nft_chain_nat nf_nat nft_redir nft_reject nft_reject_inet nft_ct nft_limit zram; do
+        modprobe -q "$m" 2>/dev/null
+    done
+    if ! freevpn_system_upgrade; then
+        freevpn_log upgrade "the package update FAILED (pacman)"
+        return 1
+    fi
+    freevpn_install_pt >/dev/null || freevpn_log upgrade "the bridge transports were not updated (kept the installed ones)"
+
+    if [ "$I2P_ENABLED" = 1 ] && ! pacman -Qq i2p &>/dev/null; then
+        latest=$(freevpn_latest_i2p)
+        have=$(freevpn_i2p_version)
+        if [ -n "$latest" ] && [ "$latest" != "$have" ] &&
+           [ "$(printf '%s\n%s\n' "$have" "$latest" | sort -V | tail -n1)" = "$latest" ]; then
+            freevpn_log upgrade "building I2P $latest (installed: ${have:-none})"
+            if freevpn_install_i2p "$latest"; then
+                set_conf I2P_VERSION "$latest"
+            else
+                freevpn_log upgrade "I2P $latest FAILED to build; keeping $have"
+            fi
+        fi
+    fi
+    install -d -m 0755 "$FREEVPN_STATE"
+    date +%s > "$FREEVPN_STATE/last-update"
+}
+
+# Downloaded packages are deleted once they are installed: nothing pacman fetched stays on
+# the disk. (pacman -Scc would ask, and --noconfirm answers no.)
+empty_package_cache() {
+    local d
+    for d in $(pacman-conf CacheDir 2>/dev/null || echo /var/cache/pacman/pkg/); do
+        [ -d "$d" ] || continue
+        find "$d" -mindepth 1 -maxdepth 1 \( -name '*.pkg.tar*' -o -name 'download-*' \) -exec rm -rf {} + 2>/dev/null
+    done
+    return 0
+}
+
+# How the last upgrade went, for the login status line. On disk: the reboot clears RAM.
+record_upgrade() {
+    install -d -m 0755 "$FREEVPN_STATE"
+    echo "$*" > "$FREEVPN_STATE/last-upgrade"
+}
+
+# "upgrade", by hand or once a week by itself, always the same: packages, then the newest
+# Free-VPN from its repository (whose own sync does the installing),
+# then a reboot so everything runs the new versions. If the packages fail, nothing else runs
+# and the server does not reboot: a half-finished pacman run might not boot.
+cmd_upgrade() {
+    local clone=$FREEVPN_RAM/sync attempt ok=false rev installed result=ok
+    update_lock
+    freevpn_log upgrade "started"
+    if ! update_packages; then
+        record_upgrade "failed: the package update did not finish (nothing else changed)"
+        freevpn_log upgrade "stopped: Free-VPN was not synced, and the server does not reboot"
+        return 1
+    fi
+
+    installed=$(cut -d' ' -f1 "$FREEVPN_STATE/commit" 2>/dev/null)
+    freevpn_log upgrade "downloading the newest Free-VPN"
+    for attempt in 1 2 3 4 5; do
+        rm -rf "$clone"
+        if GIT_TERMINAL_PROMPT=0 git clone -q --depth 1 ${FREEVPN_BRANCH:+--branch "$FREEVPN_BRANCH"} "$FREEVPN_REPO" "$clone" 2>/dev/null; then
+            ok=true
+            break
+        fi
+        [ "$attempt" -lt 5 ] && sleep "${FREEVPN_RETRY_DELAY:-5}"
+    done
+    if [ "$ok" != true ] || [ ! -f "$clone/files/freevpn-installer/sync" ]; then
+        result="packages updated, but Free-VPN could not be downloaded (stays at ${installed:-the installed version})"
+    else
+        rev=$(git -C "$clone" rev-parse --short HEAD)
+        freevpn_log upgrade "syncing to Free-VPN $rev"
+        if bash "$clone/files/freevpn-installer/sync"; then
+            freevpn_log upgrade "synced to Free-VPN $rev"
+        else
+            result="packages updated, but the sync to Free-VPN $rev failed"
+        fi
+    fi
+    rm -rf "$clone"
+    empty_package_cache
+    record_upgrade "$result"
+    [ "$result" = ok ] || freevpn_log upgrade "$result"
+
+    echo "Upgrade complete. Rebooting in 3 seconds..."
+    freevpn_log upgrade "rebooting"
+    sleep 3
+    sync
+    reboot
+}
+
+### WIPE ###
+
+cmd_wipe() {
+    local f poweroff=1 arg
+    for arg in "$@"; do
+        case "$arg" in
+            --yes) ;;
+            --no-poweroff) poweroff=0 ;;
+        esac
+    done
+    case " $* " in *" --yes "*) ;; *)
+        die "this destroys the WireGuard keys, every user and the I2P login, clears all RAM state and powers off. Repeat with --yes" ;;
+    esac
+    for f in freevpn-watchdog freevpn-i2p freevpn-tor freevpn-wireguard; do
+        freevpn_service stop "$f" >/dev/null 2>&1
+    done
+    ip link show "$WG_IFACE" >/dev/null 2>&1 && ip link delete "$WG_IFACE"
+    for f in "$FREEVPN_KEYS"/* "$FREEVPN_PEERS"/* "$FREEVPN_ETC/i2p/console.auth" "$FREEVPN_ETC/tor/bridges.txt" \
+             "$FREEVPN_WG_DIR/$WG_IFACE.conf"; do
+        [ -f "$f" ] || continue
+        shred -u -z "$f" 2>/dev/null || rm -f "$f"
+    done
+    # RAM: client files, Tor and I2P state, logs; then compressed swap
+    find "$FREEVPN_RAM" -mindepth 1 -delete 2>/dev/null
+    grep -o '^/dev/zram[0-9]*' /proc/swaps 2>/dev/null | while read -r f; do swapoff "$f"; done
+    sync
+    echo "Wiped. The firewall stays loaded until power-off."
+    echo "Note: on an SSD, overwritten files may survive in spare flash cells; only full-disk encryption makes them unreadable."
+    if [ "$poweroff" = 1 ]; then
+        freevpn_poweroff
+    fi
+}
+
+### STATUS ###
+
+svc_line() {
+    local s=$1 en run
+    freevpn_service_enabled "$s" && en="${G}enabled${N}" || en="${Y}not enabled${N}"
+    freevpn_service_running "$s" && run="${G}running${N}" || run="${R}stopped${N}"
+    printf "  %-18s %b, %b\n" "$s" "$en" "$run"
+}
+
+cmd_status() {
+    local s pct last result
+    printf "${B}Services (%s)${N}\n" "$(freevpn_init)"
+    for s in $FREEVPN_SERVICES; do svc_line "$s"; done
+    printf "${B}Tor${N}\n"
+    pct=$(tor_bootstrap_percent)
+    [ "$pct" = 100 ] && printf "  bootstrap ${G}100%%${N}\n" || printf "  bootstrap ${Y}%s%%${N}\n" "$pct"
+    cmd_bridges status | sed 's/^/  /'
+    printf "${B}I2P${N}\n"
+    if [ "$I2P_ENABLED" != 1 ]; then
+        printf "  off (I2P_ENABLED=0)\n"
+    elif curl -s -o /dev/null --max-time 5 "http://127.0.0.1:$I2P_CONSOLE_PORT/"; then
+        printf "  console ${G}answering${N} at http://%s:%s/ (I2PSnark: /i2psnark/)\n" "$WG_ADDR" "$I2P_CONSOLE_PORT"
+    else
+        printf "  console ${R}not answering${N}\n"
+    fi
+    printf "${B}Firewall${N}\n"
+    cmd_firewall status | sed 's/^/  /'
+    printf "${B}VPN clients${N} (dial %s:%s)\n" "$WG_ENDPOINT" "$WG_PORT"
+    cmd_peer_list | sed 's/^/  /'
+    printf "${B}Upgrades${N}\n"
+    last=$(cat "$FREEVPN_STATE/last-update" 2>/dev/null)
+    if [ -n "$last" ]; then
+        printf "  last upgrade %s days ago" "$(( ($(date +%s) - last) / 86400 ))"
+    else
+        printf "  never upgraded"
+    fi
+    if [ "$AUTO_UPDATE" = 1 ]; then printf " (automatic: weekly, at %s:00)\n" "$AUTO_REBOOT_HOUR"; else printf " (automatic: off)\n"; fi
+    result=$(cat "$FREEVPN_STATE/last-upgrade" 2>/dev/null)
+    case "$result" in ok|"") ;; *) printf "  ${Y}last upgrade: %s${N}\n" "$result" ;; esac
+    printf "${B}RAM state${N}\n"
+    df -h --output=used,size,target "$FREEVPN_RAM" 2>/dev/null | tail -n +2 | sed 's/^/  /'
+    if [ -x /usr/local/bin/overlay ]; then
+        /usr/local/bin/overlay status 2>/dev/null | sed 's/^/  /'
+    fi
+}
+
+### MAIN ###
+
+case "${1:-status}" in
+    status) need_root "$@"; cmd_status ;;
+    apply|render) need_root "$@"; cmd_apply ;;
+    peer)
+        need_root "$@"
+        case "${2:-list}" in
+            add) [ -n "${3:-}" ] || die "usage: freevpn peer add NAME [--admin] [--tor-browser] [--pubkey KEY]"; cmd_peer_add "${@:3}" ;;
+            set) cmd_peer_set "${@:3}" ;;
+            rekey) cmd_peer_rekey "${3:-}" ;;
+            remove|rm) cmd_peer_remove "${3:-}" ;;
+            list|ls) cmd_peer_list ;;
+            show) cmd_peer_show "${3:-}" "${4:-}" ;;
+            *) die "usage: freevpn peer add|set|show|rekey|remove|list" ;;
+        esac
+        ;;
+    bridges) need_root "$@"; cmd_bridges "${2:-status}" "${3:-}" ;;
+    console-password) need_root "$@"; cmd_console_password "${2:-}" ;;
+    firewall) need_root "$@"; cmd_firewall "${2:-status}" "${3:-}" ;;
+    upgrade)
+        need_root "$@"
+        [ $# -eq 1 ] || die "upgrade takes no options; just type: upgrade"
+        # Packages and the sync reach the disk, never the RAM overlay; downloads stay in RAM
+        freevpn_on_disk "$@"
+        cmd_upgrade
+        ;;
+    wipe) need_root "$@"; cmd_wipe "${@:2}" ;;
+    restart)
+        need_root "$@"
+        case "${2:-all}" in
+            all)
+                for s in $FREEVPN_SERVICES; do
+                    [ "$s" = freevpn-i2p ] && [ "$I2P_ENABLED" != 1 ] && continue
+                    freevpn_service restart "$s"
+                done
+                ;;
+            tor|i2p|wireguard|firewall|watchdog|overlay) freevpn_service restart "freevpn-$2" ;;
+            *) die "usage: freevpn restart [tor|i2p|wireguard|firewall|watchdog|overlay|all]" ;;
+        esac
+        ;;
+    logs) need_root "$@"; tail -n "${2:-50}" "$FREEVPN_LOG"/freevpn.log "$FREEVPN_LOG"/tor/notices.log 2>/dev/null ;;
+    -h|--help|help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *) die "unknown command $1 (freevpn help)" ;;
+esac

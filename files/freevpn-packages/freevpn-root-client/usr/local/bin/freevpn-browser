@@ -1,0 +1,216 @@
+#!/bin/bash
+# freevpn-browser: browse with nothing written to disk.
+#
+#   freevpn-browser                       the best browser available (see below), in RAM
+#   freevpn-browser --install-tor-browser download Tor Browser, check its signature (Tor
+#                                        Browser Developers key) and unpack it
+#   FREEVPN_BROWSER=NAME freevpn-browser   force one: tor-browser, mullvad-browser, librewolf,
+#                                        firefox, chromium, brave
+#
+# Preference order:
+#   1. Tor Browser through the gateway's Tor (this device must be an admin or --tor-browser
+#      peer): every site gets its own Tor circuits, and Tor Browser's fingerprinting defences
+#      make you look like every other Tor Browser user. Tor Browser's own Tor is not started.
+#   2. Mullvad Browser (same anti-fingerprinting, without Tor's per-site circuits)
+#   3. LibreWolf, Firefox or Chromium with hardened settings
+#
+# The whole browser (Tor Browser's program files included), its profile, cache, cookies and
+# history, and every dotfile it or its toolkit writes, live in a fresh directory under
+# /run/freevpn-ram, a tmpfs that is not swapped where the kernel supports noswap. The
+# directory is deleted when the browser exits. Downloads ask where to save.
+
+set -u
+CLIENT_ETC=/etc/freevpn-client
+RAM=/run/freevpn-ram
+GW_WG_ADDR=""
+I2P_PROXY_PORT=4444
+TOR_SOCKS_PORT=9150
+# shellcheck disable=SC1091
+[ -r "$CLIENT_ETC/client.conf" ] && . "$CLIENT_ETC/client.conf"
+TB_HOME=${XDG_DATA_HOME:-$HOME/.local/share}/freevpn-browser/tor-browser
+TB_KEY=EF6E286DDA85EA2A4BA7DE684E2C6E8793298290
+
+die() { printf 'freevpn-browser: %s\n' "$*" >&2; exit 1; }
+warn() { printf 'freevpn-browser: warning: %s\n' "$*" >&2; }
+note() { printf 'freevpn-browser: %s\n' "$*" >&2; }
+
+[ "$EUID" -ne 0 ] || die "run this as your normal user, not root"
+
+### TOR BROWSER ###
+
+install_tor_browser() {
+    local arch ver url tmp out
+    case "$(uname -m)" in
+        x86_64) arch=x86_64 ;;
+        aarch64) arch=aarch64 ;;
+        *) die "Tor Browser is not built for $(uname -m)" ;;
+    esac
+    ver=$(curl -fsSL --max-time 120 https://aus1.torproject.org/torbrowser/update_3/release/downloads.json |
+        grep -oE '"version" *: *"[0-9.]+"' | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1)
+    [ -n "$ver" ] || die "could not find the current Tor Browser version"
+    url=https://dist.torproject.org/torbrowser/$ver/tor-browser-linux-$arch-$ver.tar.xz
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' RETURN
+    note "downloading Tor Browser $ver..."
+    curl -fL --retry 3 -o "$tmp/tb.tar.xz" "$url" && curl -fL --retry 3 -o "$tmp/tb.tar.xz.asc" "$url.asc" &&
+        curl -fsSL "https://keys.openpgp.org/vks/v1/by-fingerprint/$TB_KEY" > "$tmp/key.asc" ||
+        die "download failed"
+    mkdir -m 0700 "$tmp/gnupg"
+    gpg --homedir "$tmp/gnupg" --batch --quiet --import "$tmp/key.asc" 2>/dev/null
+    out=$(gpg --homedir "$tmp/gnupg" --batch --status-fd 1 --verify "$tmp/tb.tar.xz.asc" "$tmp/tb.tar.xz" 2>/dev/null)
+    grep -q "^\[GNUPG:\] VALIDSIG .*$TB_KEY" <<< "$out" || die "the Tor Browser signature is NOT valid; nothing was installed"
+    note "signature verified (Tor Browser Developers, $TB_KEY)"
+    rm -rf "$TB_HOME.new"
+    mkdir -p "$TB_HOME.new"
+    tar -xJf "$tmp/tb.tar.xz" -C "$TB_HOME.new" --strip-components=1 || die "could not unpack Tor Browser"
+    echo "$ver" > "$TB_HOME.new/.freevpn-version"
+    rm -rf "$TB_HOME"
+    mv "$TB_HOME.new" "$TB_HOME"
+    note "Tor Browser $ver installed in $TB_HOME (it runs from a RAM copy)"
+}
+
+tor_browser_source() {
+    local d
+    for d in "$TB_HOME" "${XDG_DATA_HOME:-$HOME/.local/share}/torbrowser/tbb/$(uname -m)/tor-browser"; do
+        [ -x "$d/Browser/start-tor-browser" ] && { echo "$d"; return 0; }
+    done
+    return 1
+}
+
+gateway_socks_ok() {
+    [ -n "$GW_WG_ADDR" ] && timeout 3 bash -c "exec 3<>/dev/tcp/$GW_WG_ADDR/$TOR_SOCKS_PORT" 2>/dev/null
+}
+
+if [ "${1:-}" = --install-tor-browser ]; then
+    install_tor_browser
+    exit 0
+fi
+
+### RAM DIRECTORY ###
+
+ram_fs() { findmnt -no FSTYPE --target "$1" 2>/dev/null; }
+case "$(ram_fs "$RAM")" in
+    tmpfs|ramfs) ;;
+    *)
+        RAM=${XDG_RUNTIME_DIR:-}
+        [ -n "$RAM" ] && [ "$(ram_fs "$RAM")" = tmpfs ] ||
+            die "no RAM directory: /run/freevpn-ram is not mounted (freevpn-client on) and XDG_RUNTIME_DIR is not a tmpfs"
+        warn "using $RAM; it may be swapped to disk"
+        ;;
+esac
+findmnt -no OPTIONS --target "$RAM" | grep -q noswap || warn "$RAM is a tmpfs without noswap; its pages could reach swap"
+if awk 'NR > 1 && $1 !~ /zram/ { found = 1 } END { exit !found }' /proc/swaps 2>/dev/null; then
+    warn "swap on disk is active, so browser memory could be written to the SSD; use zram only or encrypted swap"
+fi
+
+### CHOOSE ###
+
+browser=${FREEVPN_BROWSER:-}
+tb_src=""
+if [ -z "$browser" ] || [ "$browser" = tor-browser ]; then
+    if tb_src=$(tor_browser_source) && gateway_socks_ok; then
+        browser=tor-browser
+    elif [ "$browser" = tor-browser ]; then
+        [ -n "$tb_src" ] || die "Tor Browser is not installed: freevpn-browser --install-tor-browser"
+        die "the gateway's Tor Browser port ($GW_WG_ADDR:$TOR_SOCKS_PORT) refused this device; on the gateway: freevpn peer set NAME tor-browser=1"
+    else
+        [ -n "$tb_src" ] || note "for the strongest privacy install Tor Browser: freevpn-browser --install-tor-browser"
+        [ -n "$tb_src" ] && note "this device may not use the gateway's Tor Browser port; using another browser"
+        browser=""
+    fi
+fi
+if [ -z "$browser" ]; then
+    for b in mullvad-browser librewolf firefox firefox-esr chromium ungoogled-chromium brave; do
+        command -v "$b" >/dev/null 2>&1 && { browser=$b; break; }
+    done
+fi
+[ -n "$browser" ] || die "no supported browser found (freevpn-browser --install-tor-browser, or install librewolf, firefox or chromium)"
+
+### RUN ###
+
+real_home=$HOME
+dir=$(mktemp -d "$RAM/browser-$(id -un).XXXXXXXX") || die "cannot create a directory in $RAM"
+chmod 0700 "$dir"
+cleanup() { rm -rf "$dir"; }
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+mkdir -p "$dir/profile" "$dir/cache" "$dir/tmp" "$dir/.config" "$dir/.cache" "$dir/.local/share" "$dir/.local/state"
+
+export XAUTHORITY=${XAUTHORITY:-$real_home/.Xauthority}
+export HOME=$dir XDG_CONFIG_HOME=$dir/.config XDG_CACHE_HOME=$dir/.cache \
+       XDG_DATA_HOME=$dir/.local/share XDG_STATE_HOME=$dir/.local/state TMPDIR=$dir/tmp
+ulimit -c 0
+
+if [ "$browser" = tor-browser ]; then
+    find "$tb_src/.freevpn-version" -mtime +30 2>/dev/null | grep -q . &&
+        note "this Tor Browser copy is over a month old: freevpn-browser --install-tor-browser"
+    mkdir -p "$dir/tor-browser" && cp -a "$tb_src/." "$dir/tor-browser/" ||
+        die "could not copy Tor Browser into RAM (RAM_SIZE in $CLIENT_ETC/client.conf too small?)"
+    note "Tor Browser through the gateway's Tor ($GW_WG_ADDR:$TOR_SOCKS_PORT), running from RAM"
+    # TOR_PROVIDER=none: Tor Browser does not start or control a Tor of its own
+    TOR_PROVIDER=none TOR_SOCKS_HOST=$GW_WG_ADDR TOR_SOCKS_PORT=$TOR_SOCKS_PORT \
+        "$dir/tor-browser/Browser/start-tor-browser" "$@"
+    exit $?
+fi
+
+# .i2p names go to the gateway's I2P proxy; everything else goes straight into the tunnel (Tor)
+pac=""
+if [ -n "$GW_WG_ADDR" ]; then
+    pac="data:application/x-ns-proxy-autoconfig,function%20FindProxyForURL(u,h)%7Bif(dnsDomainIs(h,%22.i2p%22))return%20%22PROXY%20$GW_WG_ADDR:$I2P_PROXY_PORT%22;return%20%22DIRECT%22;%7D"
+fi
+
+case "$browser" in
+    mullvad-browser)
+        # Mullvad Browser is already hardened; only .i2p routing and the download folder are set
+        {
+            echo "user_pref(\"browser.download.useDownloadDir\", false);"
+            echo "user_pref(\"browser.download.dir\", \"$real_home/Downloads\");"
+            [ -n "$pac" ] && echo "user_pref(\"network.proxy.type\", 2);" && echo "user_pref(\"network.proxy.autoconfig_url\", \"$pac\");"
+        } > "$dir/profile/user.js"
+        MOZ_CRASHREPORTER_DISABLE=1 "$browser" --no-remote --new-instance --profile "$dir/profile" "$@"
+        ;;
+    *firefox*|*librewolf*)
+        cat > "$dir/profile/user.js" <<EOF
+// Written by freevpn-browser: nothing on disk, nothing that leaks around Tor
+user_pref("browser.cache.disk.enable", false);
+user_pref("browser.cache.memory.enable", true);
+user_pref("browser.privatebrowsing.autostart", true);
+user_pref("places.history.enabled", false);
+user_pref("signon.rememberSignons", false);
+user_pref("browser.formfill.enable", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("media.peerconnection.enabled", false);
+user_pref("network.trr.mode", 5);
+user_pref("network.http.http3.enable", false);
+user_pref("network.dns.disablePrefetch", true);
+user_pref("network.prefetch-next", false);
+user_pref("network.predictor.enabled", false);
+user_pref("dom.security.https_only_mode", true);
+user_pref("privacy.resistFingerprinting", true);
+user_pref("privacy.firstparty.isolate", true);
+user_pref("toolkit.telemetry.enabled", false);
+user_pref("datareporting.healthreport.uploadEnabled", false);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("browser.crashReports.unsubmittedCheck.autoSubmit2", false);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.download.useDownloadDir", false);
+user_pref("browser.download.dir", "$real_home/Downloads");
+EOF
+        if [ -n "$pac" ]; then
+            cat >> "$dir/profile/user.js" <<EOF
+user_pref("network.proxy.type", 2);
+user_pref("network.proxy.autoconfig_url", "$pac");
+EOF
+        fi
+        MOZ_CRASHREPORTER_DISABLE=1 "$browser" --no-remote --new-instance --profile "$dir/profile" "$@"
+        ;;
+    *chrom*|*brave*)
+        "$browser" --user-data-dir="$dir/profile" --disk-cache-dir="$dir/cache" --incognito \
+            --no-first-run --no-default-browser-check --disable-quic \
+            --webrtc-ip-handling-policy=disable_non_proxied_udp \
+            --disable-breakpad --disable-crash-reporter \
+            ${pac:+--proxy-pac-url="$pac"} "$@"
+        ;;
+    *) die "unsupported browser $browser" ;;
+esac

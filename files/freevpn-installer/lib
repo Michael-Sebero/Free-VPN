@@ -1,0 +1,438 @@
+#!/bin/bash
+# Shared functions for the installer and sync.
+#
+# Configuration is delivered from package directories that mirror / (files/freevpn-packages/<package>/etc/..., /usr/local/...), every file is
+# installed with install -D and verified with cmp, packages are installed one by one
+# with retries, init-specific packages come from init_pkg, and services are enabled
+# through one function that knows systemd, OpenRC, runit, dinit and s6.
+
+FREEVPN_CHECKOUT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+FREEVPN_PKG_DIR=$FREEVPN_CHECKOUT/files/freevpn-packages
+# Install into another root (staging or tests); empty means /
+FREEVPN_DESTDIR=${FREEVPN_DESTDIR:-}
+FREEVPN_FAILED=()
+FAILED_FILES=()
+REPLACED_COUNT=0
+SYSTEMD_RELOADED=false
+
+bold() { printf '\e[1m%s\e[0m\n' "$*"; }
+info() { printf '  %s\n' "$*"; }
+warn() { printf '\e[33mWarning: %s\e[0m\n' "$*" >&2; }
+die() { printf '\e[31mError: %s\e[0m\n' "$*" >&2; exit 1; }
+
+# ask "Question" default -> REPLY (the default when --yes or no terminal)
+ask() {
+    local q=$1 def=${2:-}
+    if [ "${FREEVPN_ASSUME_YES:-0}" = 1 ] || [ ! -t 0 ]; then
+        REPLY=$def
+        return
+    fi
+    read -r -p "$q${def:+ [$def]}: " REPLY
+    REPLY=${REPLY:-$def}
+}
+
+ask_yes_no() {
+    ask "$1 (y/n)" "${2:-n}"
+    case "$REPLY" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+### FILE DELIVERY ###
+
+replace_file() {
+    local src="$1" dest="$2" mode="$3"
+    local was_immutable=0 installed=0
+
+    if [ -f "$dest" ] && [ ! -L "$dest" ] && lsattr -d "$dest" 2>/dev/null | grep -q "^....i"; then
+        was_immutable=1
+        chattr -i "$dest" 2>/dev/null || true
+    fi
+
+    # A symlink at the destination (such as a resolv.conf managed elsewhere) is replaced by the file
+    [ -L "$dest" ] && rm -f "$dest"
+
+    if install -D -T -m "$mode" "$src" "$dest"; then
+        installed=1
+    fi
+
+    if [ "$was_immutable" -eq 1 ]; then
+        chattr +i "$dest" 2>/dev/null || true
+    fi
+
+    [ "$installed" -eq 1 ] && [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$src" "$dest"
+}
+
+install_freevpn_package() {
+    local pkg_dir="$FREEVPN_PKG_DIR/$1"
+    local src rel mode count=0
+
+    if [ ! -d "$pkg_dir" ]; then
+        echo "Error: $pkg_dir does not exist." >&2
+        FAILED_FILES+=("package $1 (missing from the repository)")
+        return 0
+    fi
+
+    bold "Installing $1..."
+    while IFS= read -r -d "" src; do
+        rel="${src#"$pkg_dir"/}"
+        if [ -x "$src" ]; then mode=755; else mode=644; fi
+        if replace_file "$src" "$FREEVPN_DESTDIR/$rel" "$mode"; then
+            count=$((count + 1))
+        else
+            echo "Error: failed to replace $FREEVPN_DESTDIR/$rel" >&2
+            FAILED_FILES+=("$FREEVPN_DESTDIR/$rel")
+        fi
+    done < <(find "$pkg_dir" -type f -print0)
+
+    REPLACED_COUNT=$((REPLACED_COUNT + count))
+    echo "  $count files replaced and verified"
+    # New unit files / service definitions: systemd and s6 must look again
+    SYSTEMD_RELOADED=false
+    S6_REPO_SYNCED=false
+}
+
+# Files an earlier version installed under a name this one no longer uses (renamed since) are
+# removed, so nothing is left behind: Free-VPN's sysctl files, programs whose first lines
+# carry its name, and license texts identical to one it ships.
+remove_renamed_files() {
+    local f rel shipped lic keep
+    shipped=$(cd "$FREEVPN_PKG_DIR" && find freevpn-root-*/ -type f | cut -d/ -f2- | sed 's|^|/|')
+    for f in "$FREEVPN_DESTDIR"/etc/sysctl.d/*freevpn*.conf "$FREEVPN_DESTDIR"/usr/local/bin/* \
+             "$FREEVPN_DESTDIR"/usr/local/share/licenses/*/LICENSE; do
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        rel=${f#"$FREEVPN_DESTDIR"}
+        grep -qxF -- "$rel" <<< "$shipped" && continue
+        case "$rel" in
+            /etc/sysctl.d/*) ;;
+            /usr/local/bin/*) head -n 3 -- "$f" 2>/dev/null | grep -q 'Free-VPN' || continue ;;
+            *)
+                keep=1
+                for lic in "$FREEVPN_PKG_DIR"/freevpn-root-*/usr/local/share/licenses/*/LICENSE; do
+                    cmp -s -- "$f" "$lic" && keep=0
+                done
+                [ "$keep" = 0 ] || continue
+                ;;
+        esac
+        rm -f -- "$f" && info "removed $rel (renamed in this version)"
+        [ "$rel" = "${rel%/LICENSE}" ] || rmdir -- "${f%/LICENSE}" 2>/dev/null
+    done
+    return 0
+}
+
+# Every file must be replaced and verified before the installer goes any further.
+check_freevpn_install() {
+    local f
+    if [ "${#FAILED_FILES[@]}" -gt 0 ]; then
+        echo -e "\e[1mThe following files could NOT be replaced:\e[0m" >&2
+        for f in "${FAILED_FILES[@]}"; do
+            echo "  - $f" >&2
+        done
+        die "installation stopped before any service was changed. Fix the problem and run the installer again."
+    fi
+    echo "All $REPLACED_COUNT files replaced and verified."
+}
+
+### DISTRIBUTION AND INIT SYSTEM ###
+
+detect_distro() {
+    command -v pacman >/dev/null 2>&1 || die "this installer supports Arch Linux and Artix (pacman) only"
+    case "$(. /etc/os-release 2>/dev/null; echo "$ID")" in
+        artix) echo artix ;;
+        *) echo arch ;;
+    esac
+}
+
+detect_init_system() {
+    if [ -n "${FREEVPN_INIT:-}" ]; then
+        echo "$FREEVPN_INIT"
+        return
+    fi
+    if [ -d /run/systemd/system ]; then
+        echo systemd
+        return
+    fi
+    case "$(ps -p 1 -o comm= 2>/dev/null)" in
+        systemd) echo systemd; return ;;
+        dinit) echo dinit; return ;;
+        runit) echo runit; return ;;
+        s6-svscan) echo s6; return ;;
+        openrc-init) echo openrc; return ;;
+    esac
+    # PID 1 is sysvinit's init on Artix OpenRC; otherwise go by the installed packages
+    if pacman -Qi runit &>/dev/null; then echo runit
+    elif pacman -Qi dinit &>/dev/null; then echo dinit
+    elif pacman -Qi s6-rc &>/dev/null || pacman -Qi s6-base &>/dev/null; then echo s6
+    elif pacman -Qi openrc &>/dev/null; then echo openrc
+    else echo unknown
+    fi
+}
+
+init_pkg() {
+    local base_pkg="$1"
+    if [ "$INIT_SYSTEM" = "systemd" ]; then
+        echo "$base_pkg"
+    else
+        echo "${base_pkg}-${INIT_SYSTEM}"
+    fi
+}
+
+### PACKAGES ###
+
+careful_install() {
+    local failed_packages=() pkg attempt success installer
+    for pkg in "$@"; do
+        success=false
+        installer=(pacman -S)
+        if ! pacman -Si "$pkg" &>/dev/null && command -v paru &>/dev/null; then
+            installer=(paru -S)
+        fi
+        for attempt in $(seq 1 5); do
+            echo "Installing $pkg (attempt $attempt/5)..." >&2
+            if "${installer[@]}" --noconfirm --needed "$pkg"; then
+                success=true
+                break
+            elif [ "$attempt" -lt 5 ]; then
+                echo "Attempt $attempt failed for $pkg, retrying in 5 seconds..." >&2
+                sleep 5
+            fi
+        done
+        if [ "$success" != true ]; then
+            echo "All 5 attempts failed for $pkg, skipping..." >&2
+            failed_packages+=("$pkg")
+            FREEVPN_FAILED+=("$pkg")
+        fi
+    done
+
+    if [ "${#failed_packages[@]}" -gt 0 ]; then
+        echo -e "\e[1mThe following packages failed to install and were skipped:\e[0m" >&2
+        for pkg in "${failed_packages[@]}"; do
+            echo "  - $pkg" >&2
+        done
+        return 1
+    fi
+}
+
+pkg_installed() {
+    pacman -Qq "$1" &>/dev/null
+}
+
+# A kernel update deletes the running kernel's modules, so load everything the gateway
+# and the kill switch need before upgrading; they then keep working until the reboot.
+preload_kernel_modules() {
+    local m
+    for m in wireguard nf_tables nft_chain_nat nf_nat nft_redir nft_reject nft_reject_inet \
+             nf_reject_ipv4 nf_reject_ipv6 nft_ct nft_limit nft_fib nft_fib_inet nf_conntrack; do
+        modprobe -q "$m" 2>/dev/null
+    done
+    return 0
+}
+
+# Full upgrade: installing on top of a refreshed but un-upgraded system is
+# a partial upgrade, which Arch does not support.
+system_upgrade() {
+    local attempt
+    preload_kernel_modules
+    for attempt in $(seq 1 3); do
+        echo "Running full system update (attempt $attempt/3)..." >&2
+        if declare -F freevpn_system_upgrade >/dev/null; then
+            freevpn_system_upgrade && return 0
+        else
+            pacman -Syu --noconfirm && return 0
+        fi
+        sleep 5
+    done
+    warn "the system update failed; continuing with the current packages"
+    return 1
+}
+
+### SERVICES ###
+
+s6_resolve_name() {
+    local name="$1" candidate known
+    known=$(s6-rc-db list all 2>/dev/null)
+    for candidate in "$name" "${name,,}" "${name}-srv" "${name,,}-srv"; do
+        if grep -qx "$candidate" <<< "$known"; then
+            echo "$candidate"
+            return
+        fi
+    done
+    for candidate in "$name" "${name,,}" "${name}-srv" "${name,,}-srv"; do
+        if [ -d "/etc/s6/sv/$candidate" ] || [ -d "/etc/s6/adminsv/$candidate" ]; then
+            echo "$candidate"
+            return
+        fi
+    done
+    echo "$name"
+}
+
+S6_REPO_SYNCED=false
+s6_sync_repo_once() {
+    if [ "$S6_REPO_SYNCED" != "true" ] && command -v s6 >/dev/null 2>&1; then
+        s6 repository sync >/dev/null 2>&1 || true
+        S6_REPO_SYNCED=true
+    fi
+}
+
+systemd_reload_once() {
+    if [ "$INIT_SYSTEM" = systemd ] && [ "$SYSTEMD_RELOADED" != true ]; then
+        systemctl daemon-reload || true
+        SYSTEMD_RELOADED=true
+    fi
+}
+
+add_service() {
+    local service_name="$1"
+    case "$INIT_SYSTEM" in
+        s6)
+            local s6_name
+            s6_name=$(s6_resolve_name "$service_name")
+            if command -v s6 >/dev/null 2>&1; then
+                if ! s6 set enable -p "$s6_name" >/dev/null 2>&1; then
+                    s6_sync_repo_once
+                    if ! s6 set enable -p "$s6_name" >/dev/null 2>&1; then
+                        warn "s6 set enable $s6_name failed even after a repository sync; falling back to contents.d"
+                        mkdir -p /etc/s6/adminsv/default/contents.d
+                        touch "/etc/s6/adminsv/default/contents.d/$s6_name"
+                    fi
+                fi
+            elif [ -d "/etc/s6/sv/$s6_name" ] || [ -d "/etc/s6/adminsv/$s6_name" ]; then
+                mkdir -p /etc/s6/adminsv/default/contents.d
+                touch "/etc/s6/adminsv/default/contents.d/$s6_name"
+            fi
+            ;;
+        openrc)
+            rc-update add "$service_name" default
+            ;;
+        runit)
+            ln -sfn "/etc/runit/sv/$service_name" /etc/runit/runsvdir/default/
+            ;;
+        dinit)
+            local dinit_src="" dinit_dir
+            for dinit_dir in /etc/dinit.d /usr/lib/dinit.d; do
+                if [ -e "$dinit_dir/$service_name" ]; then
+                    dinit_src="$dinit_dir/$service_name"
+                    break
+                fi
+            done
+            if [ -z "$dinit_src" ]; then
+                warn "no dinit service named $service_name found in /etc/dinit.d or /usr/lib/dinit.d"
+                return 1
+            fi
+            mkdir -p /etc/dinit.d/boot.d
+            ln -sf "$dinit_src" "/etc/dinit.d/boot.d/$service_name"
+            ;;
+        systemd)
+            systemd_reload_once
+            systemctl enable "$service_name" &>/dev/null || true
+            ;;
+    esac
+}
+
+remove_service() {
+    local service_name="$1"
+    case "$INIT_SYSTEM" in
+        s6)
+            local s6_name
+            s6_name=$(s6_resolve_name "$service_name")
+            if command -v s6 >/dev/null 2>&1; then
+                if ! s6 set disable "$s6_name" >/dev/null 2>&1; then
+                    s6_sync_repo_once
+                    s6 set disable "$s6_name" >/dev/null 2>&1 ||
+                        rm -f "/etc/s6/adminsv/default/contents.d/$s6_name" 2>/dev/null || true
+                fi
+            else
+                rm -f "/etc/s6/adminsv/default/contents.d/$s6_name" 2>/dev/null || true
+            fi
+            ;;
+        openrc)
+            rc-update del "$service_name" default &>/dev/null || true
+            ;;
+        runit)
+            unlink "/etc/runit/runsvdir/default/$service_name" 2>/dev/null || true
+            ;;
+        dinit)
+            unlink "/etc/dinit.d/boot.d/$service_name" 2>/dev/null || true
+            ;;
+        systemd)
+            systemctl disable "$service_name" &>/dev/null || true
+            ;;
+    esac
+}
+
+reload_s6_db() {
+    if [ "$INIT_SYSTEM" = "s6" ]; then
+        if command -v s6 >/dev/null 2>&1; then
+            if s6 set commit -f; then
+                s6 live install --init || warn "s6 live install --init failed; service changes were compiled but not applied"
+            else
+                warn "s6 set commit failed; run s6 set check to see what is inconsistent"
+            fi
+        elif command -v s6-db-reload >/dev/null 2>&1; then
+            s6-db-reload
+        fi
+    fi
+}
+
+# Starts a service now (it must already be enabled for runit, which starts it by itself).
+start_service() {
+    local name="$1" i
+    freevpn_service_running "$name" && return 0
+    case "$INIT_SYSTEM" in
+        systemd) systemd_reload_once; systemctl start "$name" ;;
+        openrc) rc-service "$name" start ;;
+        runit)
+            local svdir
+            svdir=$(freevpn_runit_svdir)
+            for ((i = 0; i < 15; i++)); do
+                [ -e "$svdir/$name/supervise/ok" ] && break
+                sleep 1
+            done
+            SVDIR=$svdir sv up "$name"
+            ;;
+        dinit) dinitctl start "$name" ;;
+        s6) s6-rc -u change "$(s6_resolve_name "$name")" ;;
+    esac
+}
+
+stop_service() {
+    local name="$1"
+    case "$INIT_SYSTEM" in
+        systemd) systemctl stop "$name" &>/dev/null ;;
+        openrc) rc-service "$name" stop &>/dev/null ;;
+        runit) SVDIR=$(freevpn_runit_svdir) sv down "$name" &>/dev/null ;;
+        dinit) dinitctl stop "$name" &>/dev/null ;;
+        s6) s6-rc -d change "$(s6_resolve_name "$name")" &>/dev/null ;;
+    esac
+    return 0
+}
+
+# Disables and stops a distribution service that would clash with the gateway's own.
+retire_service() {
+    local name="$1"
+    remove_service "$name"
+    stop_service "$name"
+}
+
+enable_and_start() {
+    local s
+    for s in "$@"; do
+        add_service "$s"
+    done
+    reload_s6_db
+    for s in "$@"; do
+        if start_service "$s"; then
+            info "$s started"
+        else
+            warn "$s did not start; see: freevpn logs"
+            FREEVPN_FAILED+=("$s")
+        fi
+    done
+}
+
+# The user who started the installer (through sudo, doas or su), for copying the client configuration
+# somewhere they can read it
+invoking_user() {
+    local u=${SUDO_USER:-${DOAS_USER:-}}
+    [ -z "$u" ] && u=$(logname 2>/dev/null)
+    [ "$u" = root ] && u=""
+    echo "$u"
+}

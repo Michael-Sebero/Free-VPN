@@ -1,0 +1,32 @@
+#!/bin/bash
+# Free-VPN: react at once when the LAN link comes back, instead of waiting for
+# the watchdog's next round. Makes sure the firewall is loaded and the gateway services
+# are running, then asks Tor for fresh circuits.
+# NetworkManager skips dispatcher scripts that aren't root-owned mode 755.
+
+case "$2" in
+    up|connectivity-change) ;;
+    *) exit 0 ;;
+esac
+FREEVPN_LIB=/usr/local/lib/freevpn
+. "$FREEVPN_LIB/common"
+freevpn_load
+# Only the gateway's own LAN link matters (connectivity-change carries no interface)
+[ "$1" = "$WG_IFACE" ] && exit 0
+[ -n "$LAN_IFACE" ] && [ "$2" = up ] && [ "$1" != "$LAN_IFACE" ] && exit 0
+
+if freevpn_firewall_required && ! freevpn_firewall_loaded; then
+    freevpn_log dispatcher "firewall missing after link up, reloading"
+    freevpn_firewall_load
+fi
+
+for s in freevpn-wireguard freevpn-tor freevpn-i2p freevpn-watchdog; do
+    freevpn_service_enabled "$s" || continue
+    freevpn_service_running "$s" || {
+        freevpn_log dispatcher "$s was not running after link up, starting it"
+        freevpn_service start "$s" >/dev/null 2>&1
+    }
+done
+
+tor_control "SIGNAL ACTIVE" "SIGNAL NEWNYM" >/dev/null 2>&1
+exit 0

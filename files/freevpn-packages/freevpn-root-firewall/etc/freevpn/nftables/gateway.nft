@@ -1,0 +1,181 @@
+#!/usr/sbin/nft -f
+# Free-VPN firewall. Load it with:  freevpn firewall reload
+# (which runs: nft -I /etc/freevpn/generated -f /etc/freevpn/nftables/gateway.nft)
+#
+# VPN clients, on the WireGuard interface:
+#   DNS (UDP 53) to any resolver       -> Tor DNSPort
+#   TCP to TOR_TCP_PORTS (web ports)   -> Tor TransPort (clearnet browsing)
+#   TCP to .onion addresses            -> Tor TransPort, any port
+#   I2P HTTP proxy on the gateway      -> every client (.i2p sites)
+#   I2P SAM bridge on the gateway      -> every client (torrent clients, I2P only)
+#   Tor SOCKS for Tor Browser          -> admin and --tor-browser peers only (per-site circuits)
+#   I2P console and I2PSnark, SSH      -> admin peers only
+#   everything else                    -> refused at once with a TCP reset or ICMP port
+#                                         unreachable: other UDP (QUIC, games, public
+#                                         BitTorrent DHT/uTP), other TCP ports (public
+#                                         BitTorrent peers), the home LAN and other clients
+# The gateway itself:
+#   only the tor user may reach Tor relays (TCP), only the i2p user may reach I2P peers;
+#   root and pacman's download user (updates) have their DNS answered by Tor and their web
+#   TCP sent through Tor; every other account is refused outright, because nobody uses this
+#   server to go online.
+# Nothing outside the building's own network can connect: WireGuard and SSH answer only
+# devices on the LAN (WG_FROM, lan_ssh), never the router (a port forward or NAT loopback
+# arrives from it) and never the internet. I2P takes no incoming connections.
+# IPv6 is dropped in both directions. Every packet leaving the gateway is checked twice:
+# in output (by program) and again in postrouting (by the interface it really leaves on).
+#
+# The gateway does not route (net.ipv4.ip_forward = 0), so client packets that are not
+# redirected into Tor or I2P cannot leave even if this table is deleted.
+# The table is replaced atomically: "delete table" and the new rules load in one transaction.
+
+include "freevpn-vars.nft"
+
+define PRIVATE_NETS = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 }
+
+# First 16 bytes of the plain BitTorrent handshake: "\x13BitTorrent prot"
+define BT_HANDSHAKE = 0x13426974546f7272656e742070726f74
+
+table inet freevpn
+delete table inet freevpn
+
+table inet freevpn {
+	set admin_peers {
+		type ipv4_addr
+		comment "VPN addresses allowed to open the I2P console, I2PSnark and SSH"
+	}
+
+	set socks_peers {
+		type ipv4_addr
+		comment "VPN addresses allowed to use Tor's SOCKS port (Tor Browser)"
+	}
+
+	set lan_ssh {
+		type ipv4_addr
+		comment "LAN hosts allowed to SSH to the gateway (LAN_SSH_FROM, for installing only)"
+	}
+
+	counter vpn_refused_tcp {
+		comment "client TCP refused: port outside TOR_TCP_PORTS, home LAN or another client"
+	}
+	counter vpn_refused_udp {
+		comment "client UDP refused: everything except DNS"
+	}
+	counter vpn_bittorrent {
+		comment "BitTorrent handshakes refused inside Tor connections"
+	}
+	counter local_blocked {
+		comment "packets of gateway processes that would have bypassed Tor or I2P"
+	}
+	counter remote_refused {
+		comment "connections refused because they did not come from a device on the LAN"
+	}
+	counter ipv6_dropped {
+		comment "IPv6 packets dropped"
+	}
+	counter egress_blocked {
+		comment "packets stopped by the second, interface-based check"
+	}
+
+	# Client traffic is steered here, before routing. Redirected connections are
+	# delivered to local sockets (Tor), so no packet is ever forwarded.
+	chain vpn_steer {
+		type nat hook prerouting priority dstnat; policy accept;
+		iifname != $WG_IF return
+		udp dport 53 redirect to :$TOR_DNS_PORT
+		ip daddr $WG_ADDR return
+		ip daddr $TOR_VIRT_NET meta l4proto tcp redirect to :$TOR_TRANS_PORT
+		ip daddr $PRIVATE_NETS meta l4proto { tcp, udp } redirect to :$BLOCK_PORT
+		tcp dport $TOR_TCP_PORTS redirect to :$TOR_TRANS_PORT
+		meta l4proto { tcp, udp } redirect to :$BLOCK_PORT
+	}
+
+	# The gateway's own connections: DNS to Tor, web TCP through Tor
+	chain local_steer {
+		type nat hook output priority -100; policy accept;
+		meta skuid $TOR_UID return
+		# Only root and pacman (updates), Tor and I2P go online; everyone else is refused in output
+		meta skuid != $HOST_NET_USERS return
+		udp dport 53 redirect to :$TOR_DNS_PORT
+		ip daddr $TOR_VIRT_NET meta l4proto tcp redirect to :$TOR_TRANS_PORT
+		ip daddr $PRIVATE_NETS return
+		meta skuid $I2P_UID return
+		tcp dport $TOR_TCP_PORTS redirect to :$TOR_TRANS_PORT
+	}
+
+	chain input {
+		type filter hook input priority filter; policy drop;
+		# Checked on every packet of a client's Tor connection, before established traffic is accepted
+		iifname $WG_IF tcp dport $TOR_TRANS_PORT @ih,0,128 $BT_HANDSHAKE counter name vpn_bittorrent reject with tcp reset
+		iifname "lo" accept
+		ct state invalid drop
+		ct state established,related accept
+		meta nfproto ipv6 counter name ipv6_dropped drop
+		ip saddr { $LAN_NET, $WG_NET } icmp type echo-request limit rate 5/second accept
+		# Only devices in the building connect, and only directly: never the router itself (a port
+		# forward or NAT loopback would arrive from it), never an address outside the LAN
+		iifname $LAN_IF ip saddr $LAN_GATEWAY counter name remote_refused drop
+		iifname $LAN_IF ip saddr != $WG_FROM counter name remote_refused drop
+		iifname $LAN_IF udp dport $WG_PORT accept
+		iifname $LAN_IF ip saddr @lan_ssh tcp dport 22 accept
+		iifname $WG_IF ip saddr $WG_NET jump vpn_in
+	}
+
+	chain vpn_in {
+		udp dport $TOR_DNS_PORT accept
+		tcp dport $TOR_TRANS_PORT accept
+		tcp dport $BLOCK_PORT counter name vpn_refused_tcp reject with tcp reset
+		udp dport $BLOCK_PORT counter name vpn_refused_udp reject
+		ip daddr $WG_ADDR tcp dport { $I2P_PROXY_PORT, $I2P_SAM_PORT } accept
+		ip daddr $WG_ADDR ip saddr @socks_peers tcp dport $TOR_CLIENT_SOCKS_PORT accept
+		ip daddr $WG_ADDR ip saddr @admin_peers tcp dport { $I2P_CONSOLE_PORT, 22 } accept
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
+	}
+
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+	}
+
+	chain output {
+		type filter hook output priority filter; policy drop;
+		oifname "lo" accept
+		# What local_steer redirected into Tor: the output hook still reports the original
+		# interface for it, so match the loopback destination (which never leaves the host)
+		ip daddr 127.0.0.0/8 accept
+		ct state invalid drop
+		ct state established,related accept
+		meta nfproto ipv6 counter name ipv6_dropped drop
+		# A dedicated server: other accounts have no network at all (fast refusal)
+		meta skuid != $HOST_NET_USERS meta l4proto tcp counter name local_blocked reject with tcp reset
+		meta skuid != $HOST_NET_USERS counter name local_blocked reject with icmpx admin-prohibited
+		meta skuid $TOR_UID oifname $LAN_IF meta l4proto tcp accept
+		meta skuid $I2P_UID oifname $LAN_IF meta l4proto { tcp, udp } accept
+		# WireGuard's own encrypted packets
+		oifname $LAN_IF ip daddr $WG_FROM udp sport $WG_PORT accept
+		# Link checks by the watchdog and verify
+		oifname $LAN_IF ip daddr $LAN_GATEWAY icmp type echo-request accept
+		oifname $WG_IF ip daddr $WG_NET icmp type echo-request accept
+		# Refuse the rest at once, so local programs fail fast instead of hanging
+		counter name local_blocked
+		meta l4proto tcp reject with tcp reset
+		reject with icmpx admin-prohibited
+	}
+
+	# Second wall: judged on the interface a packet really leaves on, after every
+	# redirection and reroute. Only Tor and I2P (and WireGuard itself) reach the LAN.
+	chain egress {
+		type filter hook postrouting priority filter; policy drop;
+		oifname "lo" accept
+		oifname $WG_IF accept
+		ct state established,related accept
+		meta nfproto ipv6 counter name ipv6_dropped drop
+		meta skuid $TOR_UID oifname $LAN_IF meta l4proto tcp accept
+		meta skuid $I2P_UID oifname $LAN_IF meta l4proto { tcp, udp } accept
+		oifname $LAN_IF ip daddr $WG_FROM udp sport $WG_PORT accept
+		oifname $LAN_IF ip daddr $LAN_GATEWAY icmp type echo-request accept
+		counter name egress_blocked
+	}
+}
+
+include "freevpn-sets.nft"
